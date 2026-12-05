@@ -8,7 +8,7 @@ const crypto = require('crypto');
 const os = require('os');
 const { WebSocketServer } = require('ws');
 const { startAgentServer } = require('./system/agent/agent_proxy');
-const { createLlmPool, detectOutOfMemory } = require('./system/llm/llm_pool');
+const { createLlmPool, detectOutOfMemory, parseSplitGguf } = require('./system/llm/llm_pool');
 const { createOrchestrator, validateWorkflow } = require('./system/agent/orchestrator');
 const { createGoogleDrive, isVlmImportableMime } = require('./system/gdrive/google_drive');
 const { createGitRepos, GIT_TOOL_META } = require('./system/git/git_repo');
@@ -5237,8 +5237,10 @@ app.post('/config/restore', requireAuth, jsonParser, (req, res) => {
 let modelDownloadJob = null;
 // { id, status:'downloading'|'done'|'error', phase, fileName, modelName,
 //   downloadedBytes, totalBytes, percent, error, addedModel, mmprojOnly, savedPath,
-//   startedAt, finishedAt }
+//   partIndex, partCount, startedAt, finishedAt }
 // mmprojOnly: 本体欄に mmproj の URL が貼られたとき true。保存のみで chatModels には登録しない
+// partIndex/partCount: 分割 GGUF (…-00001-of-00002.gguf) のとき、今落としているパート番号と総数。
+//   どのパートの URL が貼られても全パートを落とし、chatModels には 1 つ目を登録する
 
 // 新規モデルの保存先ディレクトリを決定（既存モデルと同じ場所を優先）
 function getModelsDir() {
@@ -5407,10 +5409,23 @@ app.post('/config/model-download', requireAuth, jsonParser, (req, res) => {
     catch { return res.status(400).json({ error: 'mmproj: ファイル名を特定できませんでした' }); }
   }
 
+  // 分割 GGUF: どのパートの URL でも、同じディレクトリの全パートを順に落とす。
+  // llama.cpp は 1 つ目を指定すれば残りを同じフォルダから読むので、登録するのは 1 つ目
+  const split = mmprojOnly ? null : parseSplitGguf(fileName);
+  const partFiles = split ? split.parts : [fileName];
+  const partUrls = partFiles.map(f => {
+    if (!split) return url;
+    const u = new URL(url);
+    u.pathname = u.pathname.replace(/[^/]*$/, encodeURIComponent(f));
+    return u.toString();
+  });
+
   const modelsDir = getModelsDir();
-  const destPath = path.join(modelsDir, fileName);
+  const destPath = path.join(modelsDir, partFiles[0]);
   const mmprojPath = mmprojFile ? path.join(modelsDir, mmprojFile) : null;
-  const modelName = (body.name && String(body.name).trim()) || fileName.replace(/\.gguf$/i, '');
+  // 表示名の既定は "-00001-of-00002" を除いたベース名
+  const modelName = (body.name && String(body.name).trim())
+    || (split ? split.base : fileName.replace(/\.gguf$/i, ''));
   const ctx = parseInt(body.ctx, 10);
   const ngl = parseInt(body.ngl, 10);
   const token = (body.hfToken && String(body.hfToken).trim()) || appConfig.hfToken || process.env.HF_TOKEN || '';
@@ -5419,8 +5434,10 @@ app.post('/config/model-download', requireAuth, jsonParser, (req, res) => {
     id: Date.now().toString(36),
     status: 'downloading',
     phase: 'model',
-    fileName,
+    fileName: partFiles[0],
     modelName,
+    partIndex: 1,
+    partCount: partFiles.length,
     modelsDir,
     downloadedBytes: 0,
     totalBytes: 0,
@@ -5433,8 +5450,12 @@ app.post('/config/model-download', requireAuth, jsonParser, (req, res) => {
     finishedAt: null,
   };
   modelDownloadJob = job;
-  log(ip, `MODEL DOWNLOAD START: ${modelName} <- ${url}${mmprojOnly ? ' (mmproj: 保存のみ)' : ''}`);
-  res.json({ ok: true, jobId: job.id, fileName, modelName, modelsDir, mmprojOnly });
+  log(ip, `MODEL DOWNLOAD START: ${modelName} <- ${url}${mmprojOnly ? ' (mmproj: 保存のみ)' : ''}`
+    + (split ? ` (分割GGUF: ${partFiles.length} パートを全て取得)` : ''));
+  res.json({
+    ok: true, jobId: job.id, fileName: partFiles[0], modelName, modelsDir, mmprojOnly,
+    partCount: partFiles.length,
+  });
 
   // バックグラウンド実行
   (async () => {
@@ -5444,7 +5465,20 @@ app.post('/config/model-download', requireAuth, jsonParser, (req, res) => {
         job.totalBytes = t;
         job.percent = t ? Math.floor((d / t) * 100) : 0;
       };
-      await downloadToFile(url, destPath, { token, onProgress });
+      for (let i = 0; i < partFiles.length; i++) {
+        job.partIndex = i + 1;
+        job.fileName = partFiles[i];
+        job.downloadedBytes = 0; job.totalBytes = 0; job.percent = 0;
+        try {
+          await downloadToFile(partUrls[i], path.join(modelsDir, partFiles[i]), { token, onProgress });
+        } catch (e) {
+          // 分割のどのパートで止まったか分かるようにする (config.json には登録しない)
+          if (partFiles.length > 1) e.message = `分割 ${i + 1}/${partFiles.length} (${partFiles[i]}): ${e.message}`;
+          throw e;
+        }
+        if (partFiles.length > 1) log(ip, `MODEL DOWNLOAD PART ${i + 1}/${partFiles.length} DONE: ${partFiles[i]}`);
+      }
+      job.fileName = partFiles[0];
       job.savedPath = destPath;
 
       if (mmprojOnly) {
@@ -5474,7 +5508,7 @@ app.post('/config/model-download', requireAuth, jsonParser, (req, res) => {
       job.status = 'done';
       job.percent = 100;
       job.finishedAt = Date.now();
-      log(ip, `MODEL DOWNLOAD DONE: ${modelName} (${fileName}) -> registered`);
+      log(ip, `MODEL DOWNLOAD DONE: ${modelName} (${partFiles[0]}${partFiles.length > 1 ? ` 他 ${partFiles.length - 1} パート` : ''}) -> registered`);
     } catch (e) {
       job.status = 'error';
       job.error = e.message;

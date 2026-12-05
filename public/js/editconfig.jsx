@@ -993,7 +993,8 @@ function App() {
               setSuccess(`✓ mmproj「${data.fileName}」を保存しました（config.json には登録していません）。`
                 + `使うモデルの extraArgs に ["--mmproj", "${data.savedPath}"] を追加して本体を再起動してください。`);
             } else {
-              setSuccess(`✓ モデル「${data.modelName}」をダウンロードして config.json に登録しました。本体を再起動すると使用できます。`);
+              const parts = data.partCount > 1 ? `（分割GGUF ${data.partCount} ファイルをすべて取得）` : '';
+              setSuccess(`✓ モデル「${data.modelName}」をダウンロードして config.json に登録しました${parts}。本体を再起動すると使用できます。`);
             }
             setDlUrl(''); setDlName(''); setDlCtx(''); setDlNgl(''); setDlMmproj('');
             await loadConfig();   // エディタに最新のconfig.jsonを反映
@@ -1026,7 +1027,8 @@ function App() {
       });
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || 'ダウンロード開始に失敗しました');
-      setDlJob({ status: 'downloading', phase: 'model', percent: 0, modelName: data.modelName, fileName: data.fileName });
+      setDlJob({ status: 'downloading', phase: 'model', percent: 0, modelName: data.modelName, fileName: data.fileName,
+        partIndex: 1, partCount: data.partCount || 1 });
       pollModelDownload();
     } catch (e) {
       setError(e.message);
@@ -1234,6 +1236,7 @@ function App() {
               <div className="model-dl-progress">
                 <div className="model-dl-progress-label">
                   {dlJob.phase === 'mmproj' ? 'mmproj ダウンロード中' : dlJob.phase === 'register' ? 'config.json に登録中' : 'モデルダウンロード中'}
+                  {dlJob.phase === 'model' && dlJob.partCount > 1 ? ` (分割 ${dlJob.partIndex}/${dlJob.partCount})` : ''}
                   {' '}{dlJob.percent || 0}%
                 </div>
                 <div className="model-dl-bar">
@@ -1249,6 +1252,7 @@ function App() {
             <div className="empty-hint" style={{ marginTop: 8 }}>
               GGUF の「resolve」または「blob」URL に対応。登録後は本体を再起動すると選択できます。
               mmproj (Vision用) の URL を貼った場合は保存のみで、chatModels には登録しません。
+              分割GGUF（…-00001-of-00002.gguf 等）はどれか1つの URL を貼れば全ファイルを取得し、1つ目を登録します。
             </div>
           </div>
 

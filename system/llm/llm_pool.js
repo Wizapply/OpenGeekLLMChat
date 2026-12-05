@@ -47,6 +47,36 @@ function detectOutOfMemory(output, signal) {
 // ファイルパスらしき引数はサイズを加算する
 const MODEL_FILE_RE = /\.(gguf|bin|safetensors)$/i;
 
+// ─── 分割 GGUF ───
+// 大きいモデルは gguf-split で "<name>-00001-of-00003.gguf" のように分割配布される。
+// llama.cpp は1つ目を指定すれば同じディレクトリの残りを自動で読むので、
+// config には1つ目だけを書く。ただしサイズ(VRAM見積もり)やダウンロードでは全部を扱う。
+const SPLIT_GGUF_RE = /^(.*)-(\d{5})-of-(\d{5})\.gguf$/i;
+
+/**
+ * ファイル名が分割 GGUF なら { base, index, count, parts } を返す。そうでなければ null。
+ * parts は 1 番目から順に並べた全パートのファイル名。
+ */
+function parseSplitGguf(fileName) {
+  const m = SPLIT_GGUF_RE.exec(String(fileName || ''));
+  if (!m) return null;
+  const index = parseInt(m[2], 10);
+  const count = parseInt(m[3], 10);
+  if (!(count >= 1 && index >= 1 && index <= count)) return null;
+  const pad = (n) => String(n).padStart(5, '0');
+  const parts = [];
+  for (let i = 1; i <= count; i++) parts.push(`${m[1]}-${pad(i)}-of-${m[3]}.gguf`);
+  return { base: m[1], index, count, parts };
+}
+
+/** モデルファイルのパスを、分割 GGUF なら全パートのパスに展開する */
+function expandSplitGgufPaths(p) {
+  const split = parseSplitGguf(path.basename(String(p || '')));
+  if (!split) return [p];
+  const dir = path.dirname(p);
+  return split.parts.map(f => path.join(dir, f));
+}
+
 // ─── GGUF ヘッダの読み取り ───
 // KVキャッシュのサイズはモデルの層数・KVヘッド数・ヘッド次元で決まる。
 // 「ctx 1024 あたり N MB」のような固定係数では実物と数倍ずれてしまい、
@@ -283,9 +313,10 @@ function estimateModelVram(model) {
       if (st.isFile()) weightsMB += st.size / (1024 * 1024);
     } catch { /* 存在しないファイルは無視 */ }
   };
-  if (model.path) addFile(model.path);
+  // 分割 GGUF は path に1つ目しか書かないので、残りのパートも足す
+  if (model.path) expandSplitGgufPaths(model.path).forEach(addFile);
   for (const a of (model.extraArgs || [])) {
-    if (typeof a === 'string' && MODEL_FILE_RE.test(a)) addFile(a);
+    if (typeof a === 'string' && MODEL_FILE_RE.test(a)) expandSplitGgufPaths(a).forEach(addFile);
   }
 
   const ctx = ctx0;
@@ -1103,4 +1134,5 @@ function createLlmPool(deps) {
 module.exports = {
   createLlmPool, estimateModelVram, estimateModelVramMB, readGgufMeta,
   parseMeasurements, getMeasured, detectOutOfMemory,
+  parseSplitGguf, expandSplitGgufPaths,
 };

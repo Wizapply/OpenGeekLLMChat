@@ -4450,6 +4450,7 @@ llama_model_load: error loading model: unable to allocate ROCm0 buffer
 
 - **保存先**: 既存モデルと同じディレクトリを自動検出（`chatModels[].path` → `embeddingModel.path` のフォルダ → なければ `models/`）。`.part` 一時ファイルに書き込み、完了時にリネーム
 - **詳細オプション（任意）**: 表示名 / `ctx` / `ngl` / **mmproj URL**（Vision用、`extraArgs` に `--mmproj` で登録）/ **HFトークン**（gated・非公開モデル用。`huggingface.co` 宛のみ送信、CDNには付与しない）
+- **分割 GGUF**: `…-00001-of-00002.gguf` のように分割配布されたモデルは、**どれか1つの URL を貼れば同じフォルダの全パートを順にダウンロード**し、`path` には1つ目を登録する（llama.cpp は1つ目を指定すれば残りを自動で読む）。進捗バーに「分割 1/2」のようにパート番号を表示。表示名の既定は `-00001-of-00002` を除いた名前。VRAM 見積もりも全パートのサイズを合算する
 - **mmproj 単体のダウンロード**: 本体欄に `mmproj-*.gguf` の URL を貼ると**保存のみ**で `chatModels` には登録しない（mmproj は単体では起動できない補助ファイルのため）。完了メッセージに保存先パスが出るので、使うモデルの `extraArgs` に `["--mmproj", "<保存先>"]` を書いて再起動する
 - **安全策**: `huggingface.co` ドメイン・`.gguf` 拡張子のみ許可。HFの `resolve` → CDN署名URL へのリダイレクトを自動追従。書き込み前に config.json を自動バックアップ（最新10件保持）。同名/同パスは上書き
 - **進捗の復帰**: 大容量ダウンロード中にページを再読込しても、進行中ジョブがあれば進捗表示を自動復帰
