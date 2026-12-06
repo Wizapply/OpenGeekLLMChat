@@ -36,6 +36,22 @@ OpenGeekLLMは、**クラウドに依存しないローカルLLM環境を自宅�
 ### 🤖 Agentic RAG（マルチターン対応）
 LLMが自ら検索要否を判断し、必要なときだけドキュメントRAG・Web検索・ファイル操作を呼び出します。最大3ターンのツール実行ループで、「一覧取得 → 内容読み込み → 応答」の段階的処理が可能。
 
+### 📖 RAGドキュメントの原文読み込み（`read_document`）
+RAG の検索結果は数百文字のチャンク（断片）なので、大きいソースコードを添付した時に「この関数全体を直して」「ファイル全体の構造を説明して」には断片からの推測でしか答えられませんでした。`read_document` ツールで、LLM が**原文を行番号付きで、必要な範囲だけ**読めるようになります。
+
+1. `search_documents` / `search_persistent_documents` の結果に、そのチャンクが原文の **何行目〜何行目か**（`行 120〜135`）が付く
+2. LLM がそれを手がかりに `read_document(name, start_line, end_line)` で前後の原文を読む（小さいファイルは `name` だけで全体が返る）
+3. 1回で返す量は `readDocumentMaxChars` で決まる。既定 `0` = 自動で、モデルのコンテキスト長の約15%（256K なら約8万字、32K なら約1万字）。長い時は行の切れ目で止まり「続きは `start_line=N`」と案内される
+4. 原文を読み進めている間はツールの周回上限が `agentContext.readDocumentToolTurns`（既定12）まで広がる。会話がコンテキスト長の `agentContext.toolContextRatio`（既定70%）を超えたら読むのをやめて、読めた範囲で回答し、未確認の範囲（ファイル名と行）を示す
+
+| 対象 | 読み出し元 |
+|---|---|
+| チャット添付ドキュメント（RAG登録されたもの） | ブラウザにある全文から切り出す |
+| サーバー登録資料（永続RAG。📚プルダウンで選択中のカテゴリ） | `POST /rag/read`。保存済みチャンクの重なりを削って全文を復元して切り出す（embedding 不要） |
+| 外部APIのツール対応モード（`rag` ツール有効時） | 同じく `read_document` ツールとして公開 |
+
+行頭の `番号 | ` は位置表示で原文には含まれない旨をツール結果に明記しており、修正したコードを書く時は「何行目〜何行目を置き換えるか」を示して行番号なしで書くよう指示しています。原文はRAG資料と同じく機密扱い（外部LLMへ送らない `privateTools` に既定で含まれる）です。切り出し規則はブラウザとサーバーで共用の `public/js/doc_reader.js` にあります。
+
 ### 🧰 エージェントハーネス（Claude 型の LLM 制御層）
 Claude Code 等の「ハーネス」に倣い、モデルの外側でエージェントを制御する層を実装（サーバー側 `harness.js` ＋ 通常チャット用 `public/js/harness_client.js`）。**通常チャットと外部APIのツール対応モードの両方**で、権限モード（`bypassPermissions` / `default` / `acceptEdits` / `plan`）とツール許可リストが実行を統制し、`PreToolUse` 等のフック、キーワード規則による判断LLM省略（System-1 即決）、`<system-reminder>` 注入（外部データ注意・残りターン警告）、同一ツール連打を止めるリピートガード、トークン予算超過時の履歴自動圧縮を備えます。通常チャットの `default` モードでは、許可リスト外の書き込みツールを実行前にブラウザの確認ダイアログで人に聞きます（Claude Code の許可プロンプト相当）。既定は従来互換（全ツール許可）で、`config.json` の `harness` セクションで段階的に厳しくできます。
 
@@ -2015,6 +2031,8 @@ opengeek-llm-chat/
 | `ragMode` | `agentic` / `always` |
 | `ragChunkSize` / `ragChunkOverlap` | 分割の粒度と重なり。embedding の ctx（BERT系は512トークン）を超えないこと。変更したら再登録が必要 |
 | `ragNeighborChunks` | ヒットの前後何チャンクを一緒に渡すか。数式と記号定義が分断されるのを防ぐ（0で無効） |
+| `readDocumentMaxChars` | `read_document` ツールが1回で返す原文の最大文字数（行番号込み）。既定 `0` = 自動（チャットはモデルのコンテキスト長の約15%、外部APIは 12000）。超えたら行の切れ目で止め、続きの `start_line` を案内する |
+| `agentContext.maxToolTurns` / `agentContext.readDocumentToolTurns` / `agentContext.toolContextRatio` | 通常チャットのツール周回上限（既定4）／`read_document` 使用時に広げる上限（既定12）／ツール結果でコンテキストがこの割合を超えたら打ち切って回答へ（既定0.7） |
 | `ragRelaxSamplers` | 検索結果を渡して回答させる時、繰り返しペナルティ（DRY・repeat_penalty）を外す。既定 `true`。**RAG で原文どおりの引用が必要なら切らないこと**（詳細は下記） |
 | `ragAlwaysSearch` | 毎ターン必ず永続RAGを検索する。判断モデルが `web_search` を選んだり検索を省いたりする場合に `true`。既定 `false`（チャット欄の📚トグルがONのチャットでのみ効く） |
 | `ragEnabledByDefault` | チャット欄の📚プルダウン（登録資料の検索）の初期値。既定 `false` = 「使用しない」。`true` にすると「すべての資料」で始まる |

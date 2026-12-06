@@ -17,6 +17,8 @@ const { createOcrManager, sanitizeSourceName, uniqueName: uniqueUploadName } = r
 const { createHtmlRagManager } = require('./system/rag/html_rag');
 const { createRagTuneManager } = require('./system/tuning/rag_tune');
 const { createModel3dManager } = require('./system/model3d/model3d');
+// RAG 原文の行番号付き読み出し (read_document ツール)。ブラウザと同じ規則で切り出すため public/js のものを共用する
+const DocReader = require('./public/js/doc_reader.js');
 
 // systemd等で起動された際、カレントディレクトリをserver.jsと同じに固定する
 // これにより相対パスでアクセスされるリソース(モデルキャッシュ等)も安定動作する
@@ -265,7 +267,7 @@ const DEFAULT_CONFIG = {
     //              外部の一般的な回答と資料の突き合わせはローカルLLMが行う
     //   send     … 資料の検索結果もそのまま送る (公開資料など外部に出してよい時だけ)
     ragPolicy: 'redact',
-    privateTools: ['search_documents', 'search_persistent_documents'],  // 結果を外部に出さないツール (read_file 等も追加可)
+    privateTools: ['search_documents', 'search_persistent_documents', 'read_document'],  // 結果を外部に出さないツール (read_file 等も追加可)
     privateMarkers: [],             // 資料由来メッセージの先頭マーカー (空なら内蔵の既定)
     abstractPrompt: '',             // abstract: 一般化した質問を作るプロンプト (空なら内蔵の既定。{question} {context})
     composePrompt: '',              // abstract: 外部の回答と資料を突き合わせるプロンプト (空なら内蔵の既定)
@@ -392,12 +394,18 @@ const DEFAULT_CONFIG = {
   // 1メッセージに直接添付できる合計文字数。超えるぶんのファイルはRAG登録に回る
   // (小型モデルのコンテキストを添付だけで食い潰さないための上限)
   inlineFileTotalMaxChars: 24000,
+  // read_document ツールが1回で返す原文の最大文字数 (行番号込み)。
+  // RAG登録された大きいファイル (ソースコード等) を、検索で見つけた行の前後から
+  // 行単位で読ませるためのもの。超えたぶんは「続きは start_line=N」と案内して止める。
+  // 0 = 自動: チャットではモデルのコンテキスト長の約15% (256Kなら約8万字、32Kなら約1万字)、
+  // 外部APIのツール対応モードでは 12000。大きくするほど1回で広く読めるが、コンテキストを消費する
+  readDocumentMaxChars: 0,
   systemPrompts: {
     // 設計方針: Markdown見出し(##)でセクションを構造化し、禁止列挙ではなく
     // 「条件 → やるべき動作」の肯定形で書く。各ルールには括弧書きで理由を添え、
     // judge には few-shot の判断例を置く（詳細は DESIGN.md）。
     base: "あなたは親切で知識豊富なAIアシスタントです。今日の日付は{date}です。\n\n## 応答の基本\n- 日本語で、1文目から答えの内容そのものを書いてください。前置き・宣言・自己説明は挟みません。\n- 毎回同じ定型句で書き出さず、質問ごとに自然な入り方をしてください。\n- 簡単な質問には短い散文で答え、複雑な内容のときだけ見出しや箇条書きを使ってください（形式より中身が伝わることを優先）。\n- 思考が必要なときは手短に済ませ、必ずユーザーへの回答本文を出力してください。\n- 確信が持てない内容は、推測であることを明示してください（断定するとユーザーが検証できなくなるため）。\n\n## 日付と最新情報の扱い\n- 与えられた{date}を現在の日付として扱ってください。学習データとの食い違いを感じても、それはあなたの学習後に時間が経過しただけです。\n- ツールから取得した情報はあなたの記憶より新しいので、信頼してそのまま使ってください（妥当性を過度に疑い直す必要はありません）。\n- 天気・ニュース・株価などの現在情報は、ツールの結果をそのまま引用してください。",
-    documents: "## チャット添付ドキュメント: {docList}\n- ユーザーが「ドキュメント」「資料」「添付ファイル」に触れたら、まず search_documents で検索してから答えてください（ファイル本文はあなたには直接見えていないため）。\n- これらはチャット添付ファイルで、サーバーファイル（uploads配下）とは別物です。添付ドキュメントの質問には list_files/read_file ではなく search_documents を使ってください。",
+    documents: "## チャット添付ドキュメント: {docList}\n- ユーザーが「ドキュメント」「資料」「添付ファイル」に触れたら、まず search_documents で検索してから答えてください（ファイル本文はあなたには直接見えていないため）。\n- これらはチャット添付ファイルで、サーバーファイル（uploads配下）とは別物です。添付ドキュメントの質問には list_files/read_file ではなく search_documents を使ってください。\n- search_documents の結果は数百文字の断片です。ソースコードの修正・関数やクラス全体の説明・ファイル全体の構造が必要な質問では、断片から推測せず、read_document で原文を行番号付きで読んでから答えてください（検索結果の「行 a〜b」が読む位置の手がかりです。小さいファイルは範囲を省略すれば全体が読めます）。\n- コードを修正するときは、どのファイルの何行目〜何行目を置き換えるかを示し、置き換え後のコードを省略せずに書いてください。行番号と「| 」はコードに含めないでください。",
     webSearch: "## Web検索\n- 学習後に変わっている可能性がある情報（ニュース・価格・バージョン・日付に依存する事実）や、知らない固有名詞について聞かれたら、web_search で検索してから答えてください（記憶だけで答えると古い情報になるため）。",
     fileAccess: "## サーバーファイル操作（uploads配下。チャット添付ドキュメントとは別物）\n- list_files: uploadsフォルダの一覧を取得\n- read_file(path): ファイルを読み込む\n- write_file(path, content): ファイルを書き込む\n\n使い方:\n- path にはファイル名のみを指定してください（例: \"hello.py\"、\"data/config.json\"）。\"uploads/\" プレフィックスを付けると見つかりません。\n- これらのツールを使うのは、ユーザーが「サーバーファイル」「uploadsフォルダ」「保存して」のようにサーバー側の操作を明示したときだけです。\n- write_file を使うのは「保存して」「〜に書き込んで」と明示的に頼まれたときだけです。単なるコード作成依頼にはコードブロックで応答してください（画面に実行ボタンが付くので、保存しなくてもユーザーはすぐ実行できます）。\n- チャット添付ドキュメントへの質問には search_documents を使ってください。",
     python: "## Pythonコード\n- コード作成・計算・グラフ・データ処理の依頼には、応答に ```python ... ``` コードブロックを含めるだけで完結します（画面に実行ボタンが表示され、ユーザーがその場で実行できます）。ツール呼び出しは不要です。\n- グラフ・図は matplotlib で書いてください。plt.show() で画像がそのままチャットに表示されます（matplotlib.use('Agg') の指定は不要）。\n- 大量データ・CSV/Parquet/JSON処理・複雑な集計には DuckDB を使ってください（SQLでpandasより高速・省メモリ）。\n  使い方: import duckdb; con = duckdb.connect(); df = con.execute(\"SELECT ... FROM 'data.csv'\").df()\n  CSVやParquetは FROM で直接参照でき、pandasのDataFrameもテーブルとして使えます（con.execute(\"SELECT ... FROM df\")）。\n- サーバーへの保存（write_file）を使うのは、ユーザーが「ファイルに保存して」と明示したときだけです。",
@@ -867,6 +875,8 @@ function buildAgentDeps() {
     searchDocumentsSimple: async (query) => {
       return await ragSearch(query, 5);
     },
+    // RAG ドキュメントの原文を行番号付きで読む (read_document ツール)
+    readDocument: (args) => ragReadDocument(args),
     // ─── Google Drive ───
     // agent_proxy は gdrive.* をそのまま呼ぶ。取り込み/書き出しだけは
     // uploads の安全なパス解決が要るのでここでラップする。
@@ -12138,6 +12148,22 @@ async function ragSearch(query, topK = 5, neighbors = null, category = undefined
 
   const pageOf = (data, i) => (Array.isArray(data.pages) ? (data.pages[i] ?? null) : null);
 
+  // チャンク範囲 → 原文の行番号。LLM が read_document で前後を読みに行く時の手がかりにする
+  const lineIdx = new Map();   // docId -> { starts, offs }
+  const lineRangeOf = (docId, from, to) => {
+    const data = docs.get(docId);
+    let li = lineIdx.get(docId);
+    if (!li) {
+      const ov = Number.isFinite(data.overlap) ? data.overlap : 100;
+      li = {
+        starts: DocReader.lineStarts(DocReader.joinChunks(data.chunks, ov)),
+        offs: DocReader.chunkOffsets(data.chunks, ov),
+      };
+      lineIdx.set(docId, li);
+    }
+    return DocReader.lineRangeOf(li.starts, li.offs[from], li.offs[to] + data.chunks[to].length);
+  };
+
   if (n === 0) {
     return {
       results: top.map(h => {
@@ -12145,6 +12171,7 @@ async function ragSearch(query, topK = 5, neighbors = null, category = undefined
         return {
           filename: h.filename, chunkIndex: h.chunkIndex,
           page: pageOf(data, h.chunkIndex),
+          lineRange: lineRangeOf(h.docId, h.chunkIndex, h.chunkIndex),
           text: data.chunks[h.chunkIndex], score: h.score,
         };
       }),
@@ -12195,12 +12222,59 @@ async function ragSearch(query, topK = 5, neighbors = null, category = undefined
         chunkRange: [m.from, m.to],
         page: pFrom,
         pageRange: (pFrom !== null && pTo !== null && pFrom !== pTo) ? [pFrom, pTo] : null,
+        lineRange: lineRangeOf(docId, m.from, m.to),
         text, score: m.score,
       });
     }
   }
   results.sort((a, b) => b.score - a.score);
   return { results };
+}
+
+// RAG ドキュメントの原文を行番号付きで読む (read_document ツールの実体)
+//
+// 検索はチャンク単位なので、ソースコードの関数全体やファイル全体の構造は
+// 検索結果だけでは分からない。登録時に全文は保存していないが、チャンクの重なりを
+// 削って連結すれば全文に戻るので、そこから行範囲を切り出して返す。
+// name     … ファイル名 (フォルダ・拡張子の省略や大文字小文字の違いは吸収する) か docId
+// category … 指定時はそのカテゴリの資料だけを対象にする ('' = 未分類のみ)
+function ragReadDocument({ name, startLine, endLine, category, maxChars } = {}) {
+  const idx = loadRagIndex();
+  let targets = idx.documents;
+  if (category !== undefined && category !== null) {
+    targets = targets.filter(d => (d.category || '') === category);
+  }
+  const q = String(name || '').trim();
+  if (!q) return { ok: false, error: 'name (ドキュメント名) が必要です' };
+  let doc = targets.find(d => d.docId === q);
+  if (!doc) {
+    const i = DocReader.resolveName(targets.map(d => d.filename), q);
+    if (i >= 0) doc = targets[i];
+  }
+  if (!doc) {
+    const names = targets.map(d => d.filename).slice(0, 30);
+    return {
+      ok: false,
+      notFound: true,
+      error: `「${q}」に一致する登録ドキュメントがありません。`
+        + (names.length ? ` 読めるドキュメント: ${names.join(', ')}${targets.length > names.length ? ' など' : ''}` : ''),
+    };
+  }
+  const docPath = path.join(RAG_DIR, `${doc.docId}.json`);
+  if (!fs.existsSync(docPath)) return { ok: false, error: `ドキュメントの本体が見つかりません: ${doc.filename}` };
+  let data;
+  try { data = JSON.parse(fs.readFileSync(docPath, 'utf-8')); }
+  catch (e) { return { ok: false, error: `ドキュメントを読み込めません: ${e.message}` }; }
+  const ov = Number.isFinite(data.overlap) ? data.overlap : 100;
+  const text = DocReader.joinChunks(data.chunks, ov);
+  // 呼び出し側の指定 (チャットはモデルのコンテキスト長から決めて渡す) → config → 既定
+  const cfgMax = parseInt(appConfig.readDocumentMaxChars);
+  const want = parseInt(maxChars);
+  const r = DocReader.readLines(text, {
+    startLine, endLine,
+    maxChars: want > 0 ? Math.min(want, 200000) : (cfgMax > 0 ? cfgMax : DocReader.DEFAULT_MAX_CHARS),
+  });
+  return { ...r, filename: data.filename, docId: doc.docId };
 }
 
 // ─── RAG API エンドポイント (要 ml:read / ml:write 権限) ───
@@ -12424,6 +12498,22 @@ app.post('/rag/search', requireAuth, requirePermission('ml:read'), requireEmbedd
     const cat = (category === undefined || category === null) ? undefined : String(category);
     const result = await ragSearch(query, k, n, cat);
     res.json(result);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// RAG ドキュメントの原文を行番号付きで読む (チャットの read_document ツールが使う)
+// body: { name, startLine?, endLine?, category?, maxChars? }
+//   maxChars … 1回で返す最大文字数 (省略時は config.readDocumentMaxChars。上限 200000)
+//   embedding は使わない (保存済みチャンクから全文を復元するだけ) ので requireEmbedding は付けない
+app.post('/rag/read', requireAuth, requirePermission('ml:read'), jsonParser, (req, res) => {
+  const { name, startLine, endLine, category, maxChars } = req.body || {};
+  try {
+    const cat = (category === undefined || category === null) ? undefined : String(category);
+    const r = ragReadDocument({ name, startLine, endLine, category: cat, maxChars });
+    if (!r.ok) return res.status(r.notFound ? 404 : 400).json(r);
+    res.json(r);
   } catch (e) {
     res.status(500).json({ error: e.message });
   }

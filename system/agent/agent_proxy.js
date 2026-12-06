@@ -7,7 +7,8 @@
  * /v1/chat/completions を受けてエージェントループ (ツール判断→実行→最終応答) を回す。
  *
  * 対応ツール: ml_* (5), rl_* (6), web_search, read_file, list_files,
- *             search_documents(簡易RAG), gdrive_* (Google Drive),
+ *             search_documents(簡易RAG), read_document (RAG原文の行単位読み出し),
+ *             gdrive_* (Google Drive),
  *             git_* (GitHub / Gitea / GitLab / ローカル git。定義と実行は system/git/git_repo.js)
  * 非対応: generate_image ツール, python実行 (セキュリティ・複雑性のため外部公開しない)
  * 画像生成はツールではなく OpenAI 互換の POST /v1/images/generations として、
@@ -714,11 +715,30 @@ function buildToolDefs(enabledTools, appConfig, deps = {}) {
       type: 'function',
       function: {
         name: 'search_persistent_documents',
-        description: 'サーバーに恒久的に登録済みのRAGドキュメントから、embedding ベクトル類似度で関連箇所を検索する。社内文書・マニュアル・ポリシー・FAQ等を参照するためのツール。',
+        description: 'サーバーに恒久的に登録済みのRAGドキュメントから、embedding ベクトル類似度で関連箇所を検索する。社内文書・マニュアル・ポリシー・FAQ・ソースコード等を参照するためのツール。結果は数百文字の断片で、各結果の lineRange が原文の行番号 [開始, 終了]。',
         parameters: {
           type: 'object',
           properties: { query: { type: 'string', description: '検索したい内容・キーワード' } },
           required: ['query'],
+        },
+      },
+    });
+    tools.push({
+      type: 'function',
+      function: {
+        name: 'read_document',
+        description: 'サーバーに登録済みのRAGドキュメントの原文を、行番号付きで行単位に読む。'
+          + 'search_persistent_documents の結果は断片なので、ソースコードの修正・関数全体の説明・ファイル全体の構造が要る時は、'
+          + '検索結果の filename と lineRange を手がかりにこれで前後を読むこと。start_line/end_line を省略すると先頭から読める上限まで返す。'
+          + '返り値の body の行頭「番号 | 」は位置表示で原文には含まれない。truncated が true なら nextStartLine から続きを読める。',
+        parameters: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'ドキュメントのファイル名 (検索結果の filename)' },
+            start_line: { type: 'integer', description: '読み始める行 (1始まり。省略時は1)' },
+            end_line: { type: 'integer', description: '読み終わる行 (この行を含む。省略時は上限まで)' },
+          },
+          required: ['name'],
         },
       },
     });
@@ -775,6 +795,7 @@ const TOOL_META = {
   search_persistent_documents: { readOnly: true, untrustedOutput: true, fastDirect: true,
                                  hintKeywords: ['資料', 'ドキュメント', 'マニュアル', '社内', '規定', 'FAQ'] },
   search_documents:            { readOnly: true, untrustedOutput: true },
+  read_document:               { readOnly: true, untrustedOutput: true },
   ml_list_datasets:            { readOnly: true },
   ml_describe_dataset:         { readOnly: true },
   ml_query_dataset:            { readOnly: true },
@@ -855,7 +876,7 @@ async function executeTool(fnName, fnArgs, deps, ip) {
     loadRlAgents, runRlPolicy, runRlEval, startRlTraining,
     rlOnlineAct, rlOnlineLearn,
     listUploadFiles, readUploadFile,
-    searchDocumentsSimple,
+    searchDocumentsSimple, readDocument,
     gdrive, gdriveImportToServer, gdriveUploadFromServer,
   } = deps;
 
@@ -1098,6 +1119,16 @@ async function executeTool(fnName, fnArgs, deps, ip) {
     case 'search_documents': {
       if (searchDocumentsSimple) return await searchDocumentsSimple(fnArgs.query);
       return { error: 'ドキュメント検索は利用できません (サーバーにアップロード済みドキュメントが必要)' };
+    }
+
+    case 'read_document': {
+      if (!readDocument) return { error: 'ドキュメントの原文読み込みは利用できません' };
+      const r = readDocument({
+        name: fnArgs.name || fnArgs.filename || fnArgs.path || fnArgs.file || fnArgs.document,
+        startLine: fnArgs.start_line ?? fnArgs.startLine,
+        endLine: fnArgs.end_line ?? fnArgs.endLine,
+      });
+      return r.ok ? r : { error: r.error };
     }
 
     default:

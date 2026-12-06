@@ -105,7 +105,15 @@ const DEFAULT_GIVE_UP_PATTERNS = [
 
 // ragPolicy が redact / abstract の時に外部へ送らないツールの結果 (関数名)。
 // read_file / gdrive_read_file 等も伏せたい場合は config の privateTools に追加する
-const DEFAULT_PRIVATE_TOOLS = ['search_documents', 'search_persistent_documents'];
+const DEFAULT_PRIVATE_TOOLS = ['search_documents', 'search_persistent_documents', 'read_document'];
+
+// read_document は検索ツールと同じ資料の原文を返すので、検索ツールを伏せる設定なら
+// 必ず一緒に伏せる (read_document 追加前の config.json の privateTools でも原文が漏れないように)
+function withReadDocument(list) {
+  if (list.includes('read_document')) return list;
+  return list.some(t => t === 'search_documents' || t === 'search_persistent_documents')
+    ? [...list, 'read_document'] : list;
+}
 
 // 資料由来の system/user メッセージの先頭マーカー (ブラウザ側が付ける)。これで始まるものは送らない
 //   【前のターンで実際に読んだ資料】 … 出典台帳 (buildSourceLedger)
@@ -171,7 +179,7 @@ function createCloudLlm({ getConfig, baseDir, log }) {
       confirmBeforeSend: cfg.confirmBeforeSend !== false,
       // ── RAG (機密資料) の扱い ──
       ragPolicy: ['redact', 'abstract', 'send'].includes(cfg.ragPolicy) ? cfg.ragPolicy : 'redact',
-      privateTools: Array.isArray(cfg.privateTools) ? cfg.privateTools : DEFAULT_PRIVATE_TOOLS,
+      privateTools: Array.isArray(cfg.privateTools) ? withReadDocument(cfg.privateTools) : DEFAULT_PRIVATE_TOOLS,
       privateMarkers: Array.isArray(cfg.privateMarkers) && cfg.privateMarkers.length ? cfg.privateMarkers : DEFAULT_PRIVATE_MARKERS,
       abstractPrompt: (typeof cfg.abstractPrompt === 'string' && cfg.abstractPrompt.trim()) ? cfg.abstractPrompt : DEFAULT_ABSTRACT_PROMPT,
       composePrompt: (typeof cfg.composePrompt === 'string' && cfg.composePrompt.trim()) ? cfg.composePrompt : DEFAULT_COMPOSE_PROMPT,

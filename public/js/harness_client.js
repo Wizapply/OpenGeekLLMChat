@@ -31,6 +31,7 @@
   const CHAT_TOOL_META = {
     search_documents:            { readOnly: true, untrusted: true },
     search_persistent_documents: { readOnly: true, untrusted: true },
+    read_document:               { readOnly: true, untrusted: true },
     web_search:                  { readOnly: true, untrusted: true },
     detect_objects:              { readOnly: true },
     detect_keypoints:            { readOnly: true },

@@ -204,6 +204,43 @@ Qwen/Gemma 等の寛容なテンプレートにも無害。プロキシ1箇所�
 - 判断LLMに渡す最新メッセージは `agentContext.judgeLastMessageChars`（既定 4000 文字）で
   切り詰める。質問文は添付ファイルより前に置かれるため、判断に必要な情報は失われない。
 
+### RAGドキュメントの原文読み込み（read_document）
+
+インライン添付の上限を超えたファイルはRAG登録され、LLM には検索で当たったチャンク
+（500文字）しか届かない。ソースコードの修正や関数全体の説明では断片から推測することになり、
+誤った修正案の原因になっていた。そこで「検索で場所を見つけ、原文を行単位で読む」2段構えにした:
+
+- 検索結果に行範囲を付ける。ブラウザ側は `retrieveContext` が `lineRange` を、
+  サーバー側は `ragSearch` が `lineRange`（前後チャンク連結後の範囲）を返す。
+- `read_document(name, start_line, end_line)` で原文を `  12 | コード` 形式の行番号付きで返す。
+  1回の上限は `readDocumentMaxChars`。既定 0 = 自動で、チャットではモデルのコンテキスト長の
+  約15%（2字≒1トークン。256K なら約8万字、32K なら約1万字、下限6000字）、外部APIは 12000 字。
+  超えたら行の切れ目で止めて `start_line=N` で続きを案内する（1行だけで超える minify 済み
+  コードはその行を途中で切る）。
+- 周回上限: 通常のツール周回上限（`agentContext.maxToolTurns`、既定4）では、大きいファイルの
+  比較や修正で読み終わる前に打ち切られ、最終応答（tools なし）でモデルが読みたい範囲を
+  「main.c 2670 2753 main.c 1000 1200」と本文に書いて止まった。そこで:
+  - `read_document` を実行したターンは上限を `agentContext.readDocumentToolTurns`（既定12）に広げる。
+    代わりに会話の見積もりトークンがコンテキスト長の `toolContextRatio`（既定0.7）を超えたら
+    追加のツール実行をやめる（最終応答のぶんを残す）。
+  - 周回上限・コンテキストで打ち切った時は、最終応答の system に「読めた範囲で答え、未確認の
+    範囲をファイル名と行範囲で挙げる。ファイル名や行番号だけで終えない」と明示する。
+  - それでも本文が「ファイル名 + 行番号」の並びだけ（実在するドキュメント名に限る）なら、
+    `parseReadRequests` で範囲を取り出して実際に読み（最大4か所・コンテキストの余裕の範囲）、
+    その原文を渡して回答を引き直す。読ませずに引き直すと同じ引数をまた書くだけになるため。
+- 全文の出どころ:
+  - チャット添付: `documents[].text`（無い旧データはチャンクから復元）。
+  - 永続RAG: 登録時に全文は保存していないが、チャンクは overlap 文字ずつ重なって隙間なく
+    並ぶので、重なりを削って連結すれば登録時の全文に完全に戻る（`DocReader.joinChunks`）。
+    `POST /rag/read` はこの復元だけで済むので embedding サーバーを必要としない。
+- ドキュメント名の書き崩れ（大文字小文字・フォルダの有無・拡張子の省略）は
+  `DocReader.resolveName` が吸収する。永続RAGは出典キー（`S1` 等）でも指定できる。
+- 切り出し規則は `public/js/doc_reader.js` に1つだけ置き、ブラウザ（`window.DocReader`）と
+  サーバー（`require`）で共用する（harness_client.js と同じ UMD 形式）。
+- 原文は資料そのものなので、外部LLMへ送らない `cloudLlm.privateTools` に既定で含める。
+  旧 config.json の `privateTools` に `search_documents` / `search_persistent_documents` が
+  あれば、`read_document` は自動で追加される（設定の更新漏れで原文が外へ出ないように）。
+
 ### マルチターン実装のポイント
 
 ```javascript
@@ -1865,12 +1902,16 @@ isStreaming={isLoading && i === messages.length - 1}
 | `ragMode` | string | "agentic" | agentic / always |
 | `inlineFileMaxChars` | number | 12000 | この文字数以下のテキストファイルはRAG登録せずメッセージ本文へ直接添付（0で常にRAG登録） |
 | `inlineFileTotalMaxChars` | number | 24000 | 1メッセージに直接添付できる合計文字数（超過分はRAG登録へ） |
+| `readDocumentMaxChars` | number | 0 | `read_document` ツールが1回で返す原文の最大文字数（行番号込み）。0 = 自動（チャットはモデルのコンテキスト長の約15%、外部APIは 12000） |
 | `relaxSamplersAlways` | bool | true | ユーザーに見せる最終応答では常に繰り返しペナルティ(DRY等)を外す（コマンド再掲が1文字ずつ欠ける症状の対策） |
 | `systemMessageCompat` | bool | true | 途中の system メッセージを直後の user へ連結してから送信（GPT-OSS等の「system は先頭のみ」テンプレート対策） |
 | `agentContext.smallPredict` | number | 512 | ツール判断時のmax_tokens（短文モード） |
 | `agentContext.largePredict` | number | 8192 | ツール判断時のmax_tokens（長文モード）+ continueGen時 |
 | `agentContext.judgeHistoryCount` | number | 3 | ツール判断時の履歴件数 |
 | `agentContext.judgeLastMessageChars` | number | 4000 | ツール判断に渡す最新メッセージの上限文字数（インライン添付での肥大対策） |
+| `agentContext.maxToolTurns` | number | 4 | 通常チャットのツール実行の周回上限（Gemma 系は 2 固定） |
+| `agentContext.readDocumentToolTurns` | number | 12 | `read_document` を使ったターンで広げる周回上限 |
+| `agentContext.toolContextRatio` | number | 0.7 | ツール結果を含む会話がコンテキスト長のこの割合（2字≒1トークンで見積もり）を超えたら、追加のツール実行をやめて最終応答へ進む |
 | `agentContext.fastToolRouting` | bool | true | 明白なケースは判断LLMを省略してキーワードで即決する高速ルーティング |
 | `agentContext.largeGenKeywords` | array | null | 長文モードトリガーワード（null=デフォルト使用） |
 | `logLevel` | string | "normal" | "normal"/"quiet"。quietでllama-server stdout/stderrとプロキシログを抑制 |

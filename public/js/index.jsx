@@ -223,6 +223,30 @@ function looksLikeSearchQuery(text, expectJapanese) {
   return words.length >= 2 && words.length <= 16;   // 語の羅列 = クエリらしさ
 }
 
+// ─── 「読みたい範囲だけを書いてしまった」応答の検出 ───
+// 最終応答 (tools なし) で、もっと原文を読みたいモデルが read_document の引数を
+// 本文に書いて止まることがある。実例: "main.c 2670 2753 main.c 1000 1200"
+// 本文全体が「ファイル名 + 行番号」の並びだけでできている時だけ拾い、
+// [{ name, start, end }] を返す (普通の回答文を誤って拾わないよう、余計な語があれば空)
+const READ_REQ_RE = /([\w.\-\/]+\.[A-Za-z][A-Za-z0-9]{0,7})\s*[:：(（,、]?\s*(?:行\s*)?(\d+)?(?:\s*(?:[-–〜~～,、]|\s)\s*(\d+))?\s*(?:行\s*(?:目)?)?[)）]?/g;
+function parseReadRequests(text) {
+  const t = String(text || '').replace(/read_document|start_line|end_line|name|[=:'"`*]/g, ' ').trim();
+  if (!t || t.length > 400 || t.includes('\n\n')) return [];
+  const reqs = [];
+  let m;
+  READ_REQ_RE.lastIndex = 0;
+  while ((m = READ_REQ_RE.exec(t)) !== null) {
+    if (!m[0].trim()) { READ_REQ_RE.lastIndex++; continue; }
+    const start = m[2] ? parseInt(m[2], 10) : undefined;
+    const end = m[3] ? parseInt(m[3], 10) : undefined;
+    reqs.push({ name: m[1], start, end: end !== undefined && start !== undefined && end < start ? start : end });
+  }
+  if (reqs.length === 0) return [];
+  // ファイル名と行番号を取り除いて何も残らない (= 文章を含まない) ことを確かめる
+  const rest = t.replace(READ_REQ_RE, '').replace(/[\s,、;；|\-\[\]()（）]+/g, '');
+  return rest ? [] : reqs;
+}
+
 // 末尾が「同じ文字列の連続した繰り返し」でできているかを調べ、
 // 見つかったらその周期(文字数)を、無ければ 0 を返す。
 //
@@ -379,6 +403,24 @@ function chunkText(text, chunkSize = 500, overlap = 100) {
     start += chunkSize - safeOverlap;
   }
   return chunks;
+}
+
+// ─── チャット添付ドキュメントの行番号 (read_document 用) ───
+// 検索結果に「行 a〜b」を添えて、LLM が read_document で前後の原文を読みに行けるようにする。
+// 行頭位置の索引はドキュメントごとに1回だけ作る (doc オブジェクトをキーにしたキャッシュ)
+const docLineIndexCache = new WeakMap();
+function docChunkLineRange(doc, chunkIndex) {
+  const DR = window.DocReader;
+  if (!DR || !doc || typeof doc.text !== 'string' || !Array.isArray(doc.chunks)) return null;
+  let li = docLineIndexCache.get(doc);
+  if (!li) {
+    // chunkText の既定 (500文字 / 重なり100) と同じ重なりで位置を計算する
+    li = { starts: DR.lineStarts(doc.text), offs: DR.chunkOffsets(doc.chunks, 100) };
+    docLineIndexCache.set(doc, li);
+  }
+  const off = li.offs[chunkIndex];
+  if (off === undefined) return null;
+  return DR.lineRangeOf(li.starts, off, off + String(doc.chunks[chunkIndex] || '').length);
 }
 
 // ─── Utility: コサイン類似度 ───
@@ -3146,12 +3188,17 @@ function App() {
           scored.push({
             chunk: doc.chunks[i],
             docName: doc.name,
+            chunkIndex: i,
+            doc,
             score: cosineSim(qEmb, doc.embeddings[i]),
           });
         }
       }
       scored.sort((a, b) => b.score - a.score);
-      return scored.slice(0, appConfig.ragTopK);
+      // 行範囲は上位だけ計算する (doc は行範囲の計算にだけ使い、結果には残さない)
+      return scored.slice(0, appConfig.ragTopK).map(({ doc, ...h }) => ({
+        ...h, lineRange: docChunkLineRange(doc, h.chunkIndex),
+      }));
     } catch {
       return [];
     }
@@ -3850,6 +3897,38 @@ function App() {
                   query: { type: 'string', description: '検索したい内容・キーワード (質問の核心を簡潔に)' }
                 },
                 required: ['query']
+              }
+            }
+          });
+        }
+
+        // RAG ドキュメントの原文を行番号付きで読む。検索結果はチャンク (数百文字) の
+        // 断片なので、ソースコードの修正や関数全体の説明にはこれで前後を読ませる。
+        // チャット添付ドキュメントはブラウザに全文があるので手元で切り出し、
+        // サーバー登録資料は /rag/read で読む (doc_reader.js の読み込みに失敗していたら出さない)
+        if (window.DocReader && (documents.length > 0 || persistentRagActive)) {
+          const readable = [
+            ...documents.map(d => d.name),
+            ...(persistentRagActive ? persistentRagDocNames.slice(0, 10) : []),
+          ];
+          tools.push({
+            type: 'function',
+            function: {
+              name: 'read_document',
+              description: `RAGドキュメント (${readable.join(', ')}${persistentRagActive && persistentRagDocNames.length > 10 ? ' など' : ''}) の原文を、行番号付きで行単位に読む。`
+                + 'search_documents / search_persistent_documents の結果は数百文字の断片なので、ソースコードの修正・関数やクラス全体の説明・'
+                + 'ファイル全体の構造の把握が必要な時は、検索結果の「行 a〜b」を手がかりにこのツールで前後の原文を読んでから答えること。'
+                + '小さいファイルは start_line/end_line を省略すれば全体が返る。長い場合は途中で止まり、続きの start_line が案内される。'
+                + '行頭の「番号 | 」は位置表示で原文には含まれないので、コードを書くときは付けないこと。'
+                + 'テキストで関数呼び出しを書くのではなく、必ず実際のtool_callとして呼び出すこと。',
+              parameters: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string', description: 'ドキュメント名 (検索結果に出たファイル名。登録資料は出典キー S1 等でも可)' },
+                  start_line: { type: 'integer', description: '読み始める行 (1始まり。省略時は1)' },
+                  end_line: { type: 'integer', description: '読み終わる行 (この行を含む。省略時は読める上限まで)' },
+                },
+                required: ['name']
               }
             }
           });
@@ -4596,7 +4675,8 @@ function App() {
               const s = ragSourceKey(r);
               citations.push(`【${s.key}】`);
               return `── 資料 ${s.key} ──\n`
-                + `出典キー: ${s.key}   (${s.label}${s.pageText ? ' p.' + s.pageText : ''})   類似度: ${r.score.toFixed(3)}\n`
+                + `出典キー: ${s.key}   (${s.label}${s.pageText ? ' p.' + s.pageText : ''})`
+                + `${Array.isArray(r.lineRange) ? `   行 ${r.lineRange[0]}〜${r.lineRange[1]}` : ''}   類似度: ${r.score.toFixed(3)}\n`
                 + `${r.text}\n`
                 + `── ここまでが ${s.key} の内容 ──`;
             }).join('\n\n');
@@ -4616,6 +4696,11 @@ function App() {
               + 'Web検索結果や自分の知識から書く部分には出典キーを付けません'
               + '（Web検索の内容は「Web検索によると」のように出所を言葉で添えるだけでよい）。'
               + 'どちらの扱いか迷っても、検討を書き連ねずそのまま書き分けてください。';
+            if (window.DocReader) {
+              ragResultText += '\n'
+                + '※ 各資料は断片です。前後の原文が必要なら read_document の name に出典キー (例: S1) を、'
+                + 'start_line / end_line に上の「行 a〜b」付近を指定して読めます。';
+            }
           }
 
           setMessages(prev => {
@@ -4634,6 +4719,78 @@ function App() {
             return copy;
           });
           return ragResultText;
+        };
+
+        // read_document の実体。チャット添付ドキュメントはブラウザにある全文から、
+        // サーバー登録資料は /rag/read で、行番号付きの原文を切り出して tool 結果の文字列にする
+        const readDocumentForTool = async (args) => {
+          const DR = window.DocReader;
+          const rawName = String(args.name || args.filename || args.path || args.file || args.document || '').trim();
+          const startLine = args.start_line ?? args.startLine ?? args.start;
+          const endLine = args.end_line ?? args.endLine ?? args.end;
+          // 0 / 未設定なら、いま使っているモデルのコンテキスト長から決める (doc_reader.js autoMaxChars)
+          const cfgMax = parseInt(appConfig.readDocumentMaxChars);
+          const maxChars = cfgMax > 0 ? cfgMax : DR.autoMaxChars(numCtx);
+          if (!rawName) {
+            return 'read_document エラー: name (ドキュメント名) を指定してください。読めるドキュメント: '
+              + [...documents.map(d => d.name), ...(persistentRagActive ? persistentRagDocNames : [])].join(', ');
+          }
+          // 出典キー (S1 等) は登録資料のファイル名に開く
+          const keyHit = /^S\d+$/i.test(rawName)
+            ? ragSourceRegistry.find(e => e.key.toUpperCase() === rawName.toUpperCase()) : null;
+          const name = keyHit ? keyHit.filename : rawName;
+          const rangeText = (startLine || endLine) ? ` ${startLine || 1}〜${endLine || ''}行` : '';
+          searchQueries.push({ query: `原文読み込み: ${name}${rangeText}`, resultCount: null, type: 'doc' });
+          setMessages(prev => {
+            const copy = [...prev];
+            copy[copy.length - 1] = { ...copy[copy.length - 1], agentStatus: `📖 「${name}」の原文を読み込み中...`, searchQueries: [...searchQueries] };
+            return copy;
+          });
+
+          let resultText;
+          let lines = 0;
+          const di = keyHit ? -1 : DR.resolveName(documents.map(d => d.name), name);
+          if (di >= 0) {
+            const doc = documents[di];
+            // 旧形式で text を持たない添付はチャンクから全文を復元する
+            const full = typeof doc.text === 'string' ? doc.text : DR.joinChunks(doc.chunks || [], 100);
+            const r = DR.readLines(full, { startLine, endLine, maxChars });
+            if (r.ok) lines = r.endLine - r.startLine + 1;
+            resultText = DR.formatForLlm(doc.name, r);
+          } else if (persistentRagActive) {
+            try {
+              const res = await fetch('/rag/read', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  name, startLine, endLine, maxChars,
+                  ...(persistentRagCategory !== 'all' && persistentRagCategory !== 'off'
+                    ? { category: persistentRagCategory } : {}),
+                }),
+              });
+              const r = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+              if (r.ok) lines = r.endLine - r.startLine + 1;
+              const label = r.filename || name;
+              resultText = DR.formatForLlm(label, r.ok ? r : { ok: false, error: r.error || `HTTP ${res.status}` });
+              if (r.ok && documents.length > 0) {
+                // 添付と登録資料の両方がある時は、どちらを読んだか分かるようにする
+                resultText = `(サーバー登録資料「${label}」を読みました)\n` + resultText;
+              }
+            } catch (e) {
+              resultText = `read_document エラー (${name}): ${e.message}`;
+            }
+          } else {
+            resultText = `read_document エラー: 「${name}」に一致するドキュメントがありません。`
+              + `読めるドキュメント: ${documents.map(d => d.name).join(', ')}`;
+          }
+
+          searchQueries[searchQueries.length - 1].resultCount = lines;
+          setMessages(prev => {
+            const copy = [...prev];
+            copy[copy.length - 1] = { ...copy[copy.length - 1], agentStatus: null, searchQueries: [...searchQueries] };
+            return copy;
+          });
+          return resultText;
         };
 
         // ツールが実際に生成したメディアの本物URL。
@@ -4679,6 +4836,12 @@ function App() {
             `- search_persistent_documents: サーバーに登録済みの資料 (${persistentSummary}) から検索。` +
             `★これらの資料で扱っていそうな話題なら、web_search より先に必ずこれを使う。` +
             `専門書・技術資料・社内文書・マニュアル等が登録されている`
+          );
+        }
+        if (window.DocReader && (documents.length > 0 || persistentRagActive)) {
+          toolListLines.push(
+            '- read_document: 上記ドキュメントの原文を行番号付きで読む。' +
+            '★ソースコードの修正・関数やファイル全体の説明など、検索の断片では足りない時に使う（小さいファイルは name だけで全体が読める）'
           );
         }
         if (webSearchActive) {
@@ -4873,11 +5036,36 @@ function App() {
         // Gemma はマルチターンのツール呼び出しでテキスト形式の tool_call を
         // 出すことがあるため以前は1にしていたが、1では「探して読む」が
         // 物理的にできない。テキスト形式は下のフォールバックで拾えるので2にする。
-        const MAX_TOOL_TURNS = isGemmaModel ? 2 : 4;
+        const toolTurnsCfg = parseInt(agentCtx.maxToolTurns);
+        const BASE_TOOL_TURNS = isGemmaModel ? 2 : (toolTurnsCfg > 0 ? toolTurnsCfg : 4);
+        // read_document で原文を読み進めている間は上限を広げる。
+        // 大きいファイル同士の比較やコード修正では「探す → 読む → 続きを読む → 別ファイルを読む」
+        // と周回が要り、4周では読み終わる前に打ち切られていた (最終応答で読みたかった
+        // 「main.c 2670 2753 …」をそのまま本文に書いて止まった実例)。
+        // 代わりにコンテキストの使用量で止める (下の toolCtxLimitTok)
+        const readTurnsCfg = parseInt(agentCtx.readDocumentToolTurns);
+        const READ_DOC_TOOL_TURNS = Math.max(BASE_TOOL_TURNS, readTurnsCfg > 0 ? readTurnsCfg : 12);
+        let maxToolTurns = BASE_TOOL_TURNS;
+        // ツール結果でコンテキストがこの量 (見積もりトークン) を超えたら追加のツール実行をやめ、
+        // 最終応答のぶんを残す。見積もりは内訳表示と同じ 2字≒1トークン (安全側の概算)
+        const toolCtxRatio = Number(agentCtx.toolContextRatio) > 0 && Number(agentCtx.toolContextRatio) < 1
+          ? Number(agentCtx.toolContextRatio) : 0.7;
+        const toolCtxLimitTok = Math.floor(numCtx * toolCtxRatio);
+        const estApiTokens = () => {
+          const bd = estimatePromptBreakdown(apiMessages);
+          return bd.system + bd.messages + bd.tools;
+        };
+        // 調査を途中で打ち切った理由 ('turns' | 'context' | null)。最終応答への指示に使う
+        let toolStopReason = null;
         let toolTurn = 0;
         let lastAssistantMsg = null;
 
-        while (!skipToolJudge && toolTurn < MAX_TOOL_TURNS) {
+        while (!skipToolJudge && toolTurn < maxToolTurns) {
+          if (toolTurn > 0 && estApiTokens() > toolCtxLimitTok) {
+            console.log(`[ツール実行] コンテキスト使用量 約${estApiTokens()}トークン > 上限 ${toolCtxLimitTok} → 追加のツール実行をやめて最終応答へ`);
+            toolStopReason = 'context';
+            break;
+          }
           toolTurn++;
           // 2周目以降は、最新のapiMessagesを使う（ツール結果を含んだ会話）
           const turnMessages = toolTurn === 1 ? judgeMessages : [{ role: 'system', content: judgeSystem }, ...apiMessages.slice(1)];
@@ -4886,7 +5074,7 @@ function App() {
           if (toolTurn > 1) {
             setMessages(prev => {
               const copy = [...prev];
-              copy[copy.length - 1] = { ...copy[copy.length - 1], agentStatus: `🔄 追加ツール判断中 (${toolTurn}/${MAX_TOOL_TURNS})...`, searchQueries: [...searchQueries] };
+              copy[copy.length - 1] = { ...copy[copy.length - 1], agentStatus: `🔄 追加ツール判断中 (${toolTurn}/${maxToolTurns})...`, searchQueries: [...searchQueries] };
               return copy;
             });
           }
@@ -5041,7 +5229,7 @@ function App() {
           }
           // パターン2: Python関数呼び出し形式 funcname(query='...')
           if ((!assistantMsg?.tool_calls || assistantMsg.tool_calls.length === 0) && assistantMsg?.content) {
-            const textCallMatch = assistantMsg.content.match(/(search_documents|search_persistent_documents|web_search|read_file|list_files|write_file|gdrive_search_files|gdrive_list_files|gdrive_read_file|gdrive_import_to_server)\s*\(\s*([^)]*)\)/);
+            const textCallMatch = assistantMsg.content.match(/(search_documents|search_persistent_documents|read_document|web_search|read_file|list_files|write_file|gdrive_search_files|gdrive_list_files|gdrive_read_file|gdrive_import_to_server)\s*\(\s*([^)]*)\)/);
             if (textCallMatch) {
               const fname = textCallMatch[1];
               const argsStr = textCallMatch[2];
@@ -5060,6 +5248,14 @@ function App() {
               if (pathMatch) args.path = pathMatch[1];
               if (fileIdMatch) args.fileId = fileIdMatch[1];
               if (folderIdMatch) args.folderId = folderIdMatch[1];
+              if (fname === 'read_document') {
+                const nameMatch = argsStr.match(/name\s*=\s*['"]([^'"]+)['"]/) || argsStr.match(/^\s*['"]([^'"]+)['"]/);
+                const startMatch = argsStr.match(/start_line\s*=\s*(\d+)/);
+                const endMatch = argsStr.match(/end_line\s*=\s*(\d+)/);
+                if (nameMatch) args.name = nameMatch[1];
+                if (startMatch) args.start_line = parseInt(startMatch[1], 10);
+                if (endMatch) args.end_line = parseInt(endMatch[1], 10);
+              }
               // 引数名なしの位置引数 gdrive_read_file('abc123') 形式も拾う
               if (fname.startsWith('gdrive_') && Object.keys(args).length === 0) {
                 const bare = argsStr.match(/^\s*['"]([^'"]+)['"]\s*$/);
@@ -5271,7 +5467,11 @@ function App() {
               });
 
               const resultText = results.length > 0
-                ? results.map((c, i) => `[資料${i + 1}: ${c.docName}]\n${c.chunk}`).join('\n\n')
+                ? results.map((c, i) => `[資料${i + 1}: ${c.docName}${c.lineRange ? ` 行 ${c.lineRange[0]}〜${c.lineRange[1]}` : ''}]\n${c.chunk}`).join('\n\n')
+                  + (window.DocReader
+                    ? '\n\n(これらは数百文字の断片です。コードの修正・関数全体・ファイル全体の構造が必要なら、'
+                      + 'read_document で上の「行 a〜b」の前後を原文で読んでください)'
+                    : '')
                 : '関連する資料が見つかりませんでした。';
               apiMessages.push({ role: 'tool', tool_call_id: tc.id, content: resultText });
 
@@ -5279,6 +5479,17 @@ function App() {
               // 永続RAG: サーバー側 ml/rag/ に登録済みのドキュメントから embedding 検索
               const ragResultText = await searchPersistentRag(fnArgs.query || text);
               apiMessages.push({ role: 'tool', tool_call_id: tc.id, content: ragResultText });
+
+            } else if (fnName === 'read_document') {
+              // RAG ドキュメントの原文を行番号付きで読む (検索の断片では足りない時)
+              const docText = window.DocReader
+                ? await readDocumentForTool(fnArgs)
+                : 'read_document は利用できません (doc_reader.js が読み込まれていません)';
+              apiMessages.push({ role: 'tool', tool_call_id: tc.id, content: docText });
+              if (maxToolTurns < READ_DOC_TOOL_TURNS) {
+                console.log(`[ツール実行] read_document を使用 → ツールの周回上限を ${maxToolTurns} → ${READ_DOC_TOOL_TURNS} に拡大`);
+                maxToolTurns = READ_DOC_TOOL_TURNS;
+              }
 
             } else if (fnName === 'detect_objects') {
               // 添付画像の物体検出 (Phase 1 の /ml/image/detect を再利用)。
@@ -6381,8 +6592,9 @@ function App() {
           // ループ先頭に戻って次のツール判断を試みる
         } // end while tool turn
 
-        if (toolTurn >= MAX_TOOL_TURNS && lastAssistantMsg?.tool_calls?.length > 0) {
-          console.log(`[ツール実行] 最大${MAX_TOOL_TURNS}ターンに到達。最終応答へ移行。`);
+        if (!toolStopReason && toolTurn >= maxToolTurns && lastAssistantMsg?.tool_calls?.length > 0) {
+          console.log(`[ツール実行] 最大${maxToolTurns}ターンに到達。最終応答へ移行。`);
+          toolStopReason = 'turns';
         }
 
         // コンテキスト重複除去
@@ -6448,7 +6660,16 @@ function App() {
               + (hasSourcesForAnswer
                 ? '- 追加の検索はできません。すでに得られたツール結果と自分の知識で、いま答えられる範囲を日本語で書いてください。\n'
                   + '- 結果が不十分だった場合は、分かった範囲を示したうえで「ここまでは確認できた／ここからは未確認」と切り分けて伝えてください。'
-                : '- 現時点の知識で答えられる範囲を日本語で説明し、確認が必要な点があればその旨を添えてください。'),
+                : '- 現時点の知識で答えられる範囲を日本語で説明し、確認が必要な点があればその旨を添えてください。')
+              // 調査を途中で打ち切った時は、モデルはまだ読みたい箇所を抱えている。
+              // 黙っているとその「読みたい引数」(ファイル名と行番号) を本文に書いて終わるので、
+              // 読めた範囲で答えさせ、未確認の箇所は人が読める形で書かせる
+              + (toolStopReason
+                ? '\n- ' + (toolStopReason === 'context' ? 'コンテキストの残りが少なくなった' : 'ツール呼び出しの回数の上限に達した')
+                  + 'ため、ここで調査を打ち切りました。これまでに読めた範囲だけで回答を書いてください。\n'
+                  + '- まだ読めていない箇所がある場合は、回答の最後に「未確認の範囲」としてファイル名と行範囲を箇条書きで挙げ、'
+                  + '「続けて」と送れば続きを確認できると添えてください。ファイル名や行番号だけを並べて応答を終えないでください。'
+                : ''),
           };
         }
 
@@ -6536,14 +6757,45 @@ function App() {
           // 本文が「検索クエリだけ」になっていないか。
           // ツール実行の有無で場合分けしないこと。検索が空振りした後こそ
           // モデルはもう一度引こうとして、クエリを本文に書く
-          const queryOnly = looksLikeSearchQuery(lastContent, HAS_JA_RE.test(text || ''));
-          if (queryOnly) {
+          // 「main.c 2670 2753 main.c 1000 1200」のように、読みたい範囲 (read_document の引数) だけを
+          // 書いて止まった場合は、その範囲を実際に読んでから答え直させる (読ませずに引き直すと
+          // 同じ引数をまた書くだけになる)。コンテキストに余裕がある分だけ、最大4か所まで
+          // 実在するドキュメント名に当たるものだけ (「3.12」のような普通の短い回答を拾わないため)
+          const readableNames = [...documents.map(d => d.name), ...(persistentRagActive ? persistentRagDocNames : [])];
+          const readReqs = (window.DocReader && readableNames.length > 0)
+            ? parseReadRequests(lastContent).filter(rq => window.DocReader.resolveName(readableNames, rq.name) >= 0)
+            : [];
+          let extraReadText = '';
+          if (readReqs.length > 0) {
+            console.warn(`[読み込み要求の救済] 本文が読み込み範囲の指定だけです: "${lastContent}" → その範囲を読んで回答を再生成`);
+            let used = estApiTokens();
+            for (const rq of readReqs.slice(0, 4)) {
+              if (used > toolCtxLimitTok) break;
+              const t = await readDocumentForTool({ name: rq.name, start_line: rq.start, end_line: rq.end });
+              extraReadText += (extraReadText ? '\n\n' : '') + t;
+              used += Math.ceil(t.length / 2);
+            }
+          }
+          const queryOnly = readReqs.length > 0 || looksLikeSearchQuery(lastContent, HAS_JA_RE.test(text || ''));
+          if (queryOnly && readReqs.length === 0) {
             console.warn(`[クエリ応答救済] 本文が検索クエリのようです: "${lastContent}" → 回答を再生成`);
           }
           if ((hasToolResultInHistory && lastContent.length < 5) || queryOnly) {
             if (!queryOnly) console.log('[空応答救済] ツール実行後の応答が空 → 理由説明モードで再生成');
             // 「分からない時は分からないと言って」「データ不足なら何が必要か説明して」と明示
-            const retryMessages = [
+            const retryMessages = extraReadText ? [
+              // 最終応答と同じ「ツールは呼べない・打ち切った時の書き方」の指示を引き継ぐ
+              ...finalMessages,
+              {
+                role: 'user',
+                content:
+                  '直前の応答はファイル名と行番号だけで、回答になっていませんでした。'
+                  + '読みたかったと思われる範囲を読み込んだので、以下を使ってください。\n\n'
+                  + extraReadText
+                  + '\n\nこれまでのツール結果と上の原文をもとに、ユーザーの質問への回答本文を日本語で書いてください。'
+                  + 'この応答ではツールを呼び出せません。まだ確認できていない箇所は「未確認の範囲」としてファイル名と行範囲を挙げてください。',
+              },
+            ] : [
               ...apiMessages,
               queryOnly ? {
                 // 検索クエリを書いてしまったケース。ツールが使えないことを伝え、
@@ -8769,7 +9021,7 @@ function App() {
   // ブラウザ側でも伏せておくと「何件伏せたか」をバッジに出せ、abstract モードの材料も取れる
   function cloudPrivateTools() {
     const t = cloudLlmStatus?.privateTools;
-    return Array.isArray(t) ? t : ['search_documents', 'search_persistent_documents'];
+    return Array.isArray(t) ? t : ['search_documents', 'search_persistent_documents', 'read_document'];
   }
   function cloudPrivateMarkers() {
     const m = cloudLlmStatus?.privateMarkers;
