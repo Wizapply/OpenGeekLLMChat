@@ -17,6 +17,9 @@ const { createOcrManager, sanitizeSourceName, uniqueName: uniqueUploadName } = r
 const { createHtmlRagManager } = require('./system/rag/html_rag');
 const { createRagTuneManager } = require('./system/tuning/rag_tune');
 const { createModel3dManager } = require('./system/model3d/model3d');
+const { createChatStore, sanitizeChatId } = require('./system/chat/chat_store');
+// SSRF対策 (プライベートアドレス判定と、接続直前の解決先を検査する lookup)。model3d / html_rag と共有
+const { isPrivateHostname, guardedLookup } = require('./system/net/net_guard');
 // RAG 原文の行番号付き読み出し (read_document ツール)。ブラウザと同じ規則で切り出すため public/js のものを共用する
 const DocReader = require('./public/js/doc_reader.js');
 
@@ -59,7 +62,7 @@ const DEFAULT_CONFIG = {
     commonArgs: ['--host', '127.0.0.1', '-fa', 'on'],
     // 起動から ready 判定までのタイムアウト(ms)
     readyTimeoutMs: 120000,
-    // モデルアンロードまでのアイドル時間(ms)、0で無効。※将来用、現在未使用
+    // モデルアンロードまでのアイドル時間(ms)、0で無効
     idleUnloadMs: 0,
   },
   // チャット用モデル一覧
@@ -741,6 +744,16 @@ function spawnLlamaServer(args, label, onOutput, envOverride) {
     proc.stderr.on('data', handle);
   }
   proc.on('exit', (code) => log('-', `[${label}] exited with code ${code}`));
+  // binPath が無い・実行権が無い等で spawn 自体が失敗すると 'error' が来る。
+  // リスナーが無いと未処理の 'error' イベントとして Node ごと落ちる
+  // (チャット1回でサーバーが止まり、systemd 配下では再起動ループになる)。
+  // spawn 失敗時は 'exit' が来ないので、起動待ち (exit とのレース) が
+  // readyTimeoutMs まで待たされないよう、こちらから exit を流す
+  proc.on('error', (err) => {
+    log('-', `[${label}] 起動失敗: ${err.message}`);
+    if (onOutput) { try { onOutput(`spawn error: ${err.message}\n`); } catch {} }
+    if (proc.pid === undefined) proc.emit('exit', 127, null);
+  });
   return proc;
 }
 
@@ -1192,9 +1205,17 @@ function startSharedChatServer({ id, host, port, apiKey, useHttps }) {
     // 処理中はアイドルアンロードされないよう使用時刻を更新し続ける (長い生成の途中で止まらないように)
     const keepAlive = setInterval(() => { if (backend.viaMainChat && chatProc) chatLastUsed = Date.now(); }, 10000);
     let released = false;
-    const done = () => { if (released) return; released = true; clearInterval(keepAlive); backend.release(); };
+    let proxyReq = null;
+    const done = () => {
+      if (released) return;
+      released = true;
+      clearInterval(keepAlive);
+      // クライアントが先に切れた時は llama-server 側の生成も止める
+      if (proxyReq && !res.writableFinished) proxyReq.destroy();
+      backend.release();
+    };
     res.on('close', done);
-    const proxyReq = http.request({
+    proxyReq = http.request({
       hostname: backend.host, port: backend.port, path: req.url, method: req.method,
       headers: {
         'content-type': req.headers['content-type'] || 'application/json',
@@ -1902,12 +1923,16 @@ function stopChatModel() {
 // ─── アイドル時の自動アンロード ───
 // idleUnloadMs > 0 のとき、最終使用時刻から指定msアイドルでチャットモデルをアンロード
 let chatProcAutoUnloaded = null;  // 自動アンロード時のモデル名（再ロードに使用）
+let chatActiveRequests = 0;       // /v1 プロキシで応答待ち・ストリーム中のリクエスト数
 
 setInterval(async () => {
   const ls = appConfig.llamaServer;
   if (!ls.idleUnloadMs || ls.idleUnloadMs <= 0) return;
   // チャットモデルのアイドルチェック
-  if (chatProc && !chatProcStarting && chatLastUsed) {
+  // chatActiveRequests > 0 (応答を流している最中) は対象外。chatLastUsed は
+  // リクエスト開始時にしか進まないので、1応答が idleUnloadMs より長いと
+  // 生成の途中でモデルを落としてしまう
+  if (chatProc && !chatProcStarting && chatLastUsed && chatActiveRequests === 0) {
     const idleMs = Date.now() - chatLastUsed;
     if (idleMs >= ls.idleUnloadMs) {
       log('-', `アイドル ${Math.floor(idleMs/1000)}秒経過、モデル「${chatProcModel}」を自動アンロード`);
@@ -2001,6 +2026,9 @@ async function startEmbeddingModel() {
     let embedTail = '';
     const startedEmbed = spawnLlamaServer(args, `embed`, (text) => { embedTail = (embedTail + text).slice(-4000); });
     embedProc = startedEmbed;
+    // 起動後に落ちた (OOM 等) 場合も参照を外す。残すと「起動済み」とみなされ続け、
+    // 以後の Embedding / RAG 検索が再起動されないまま 502 を返し続ける
+    startedEmbed.on('exit', () => { if (embedProc === startedEmbed) embedProc = null; });
     // 起動中にプロセスが終了したら (メモリ不足等) タイムアウトを待たずに失敗させる
     const exited = new Promise(r => startedEmbed.once('exit', (code, signal) => r({ exited: true, code, signal })));
     const result = await Promise.race([
@@ -2052,6 +2080,28 @@ function cleanup() {
   if (vjepa2Worker && vjepa2Worker.proc) try { vjepa2Worker.proc.kill('SIGTERM'); } catch {}
   // 3Dモデル生成ワーカー
   try { model3d.kill(); } catch {}
+  // 画像生成 (sd-server) / 音声合成 (TTS) サーバー。止めないと、systemd 外での再起動
+  // (直接起動への kill、pm2 等) の後も VRAM とポートを握ったまま残る
+  try { if (sdProc) sdProc.kill('SIGTERM'); } catch {}
+  try { if (ttsProc) ttsProc.kill('SIGTERM'); } catch {}
+  // 学習・後処理の子プロセス。多くは detached (別のプロセスグループ) で起動しているので、
+  // 端末の Ctrl-C も届かず、止めないと Python が GPU と DuckDB のロックを持ったまま残る
+  // (再起動後の Node からは追跡も停止もできない)。プロセスグループごと止める。
+  // 変数はこの関数より後ろで宣言されるものがあるので、起動途中の終了でも落ちないよう個別に囲む
+  const killJob = (getJob) => {
+    try {
+      const proc = getJob()?.proc;
+      if (!proc || !proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+      try { process.kill(-proc.pid, 'SIGTERM'); }   // detached の時はグループ全体
+      catch { try { proc.kill('SIGTERM'); } catch {} }
+    } catch {}
+  };
+  killJob(() => currentTuningJob);
+  killJob(() => currentPostprocess);
+  killJob(() => currentMlJob);
+  killJob(() => currentImageJob);
+  killJob(() => currentKeypointJob);
+  killJob(() => currentRlJob);
   // 外部APIサーバーも全停止
   for (const [, s] of externalServers) {
     if (s.proc && !s.proc.killed) {
@@ -2059,6 +2109,14 @@ function cleanup() {
     }
   }
 }
+// 取りこぼした Promise の拒否でサーバーごと落ちないようにする。
+// Express 4 は async ハンドラの例外を拾わないので、try の外で投げた例外
+// (不正な入力での TypeError 等) は未処理の拒否になり、既定ではプロセスが終了する。
+// 1リクエストの不備で全員のチャットと実行中の学習ジョブを巻き込まないよう、
+// ログに残して動き続ける (該当リクエストは応答が返らずタイムアウトする)
+process.on('unhandledRejection', (reason) => {
+  console.error(`${timestamp()}  -  [unhandledRejection] ${reason && reason.stack ? reason.stack : reason}`);
+});
 process.on('SIGINT', () => { cleanup(); process.exit(0); });
 process.on('SIGTERM', () => { cleanup(); process.exit(0); });
 process.on('exit', cleanup);
@@ -2072,18 +2130,52 @@ function timestamp() {
   });
 }
 
+// クライアントIP。X-Forwarded-For は「信頼するプロキシ」(trust proxy 設定。既定は
+// このマシン自身) から来た時だけ採用する (Express の req.ip がその判定を済ませている)。
+// ヘッダを無条件に信用すると、毎回違う値を付けるだけでログイン試行回数の制限
+// (IP ごとに15分5回) を回避でき、ログのIPも偽装できる。
+// WebSocket の接続要求 (Express を通らない) は req.ip が無いのでソケットのアドレスを使う
 function getIP(req) {
-  return req.headers['x-forwarded-for']?.split(',')[0].trim()
-    || req.socket?.remoteAddress?.replace('::ffff:', '')
-    || '-';
+  return String(req.ip || req.socket?.remoteAddress || '-').replace('::ffff:', '');
 }
 
 function log(ip, message) {
   console.log(`${timestamp()}  ${ip}  ${message}`);
 }
 
+// リクエストの Cookie からセッショントークン (wz_session) を取り出す。無ければ undefined
+function getSessionCookie(req) {
+  return (req.headers.cookie || '').split(';')
+    .map(c => c.trim())
+    .find(c => c.startsWith('wz_session='))?.split('=')[1];
+}
+
+// ファイルを応答に流す共通処理。通常ファイルでなければ false を返す (呼び出し側が 404 を返す)。
+// existsSync だけで createReadStream すると、ディレクトリを指された時に EISDIR が
+// 未処理の 'error' イベントになってプロセスが落ちる。読み込み途中のエラー
+// (ファイルが消えた・I/O エラー) も同じなので、必ずリスナーを付けて接続を切るだけにする
+function streamFile(res, absPath) {
+  let st = null;
+  try { st = fs.statSync(absPath); } catch {}
+  if (!st || !st.isFile()) return false;
+  fs.createReadStream(absPath)
+    .on('error', () => { if (res.headersSent) res.destroy(); else res.status(500).end(); })
+    .pipe(res);
+  return true;
+}
+
+// ダウンロード時のファイル名ヘッダ。日本語などの非 ASCII 名をそのまま入れると
+// setHeader が ERR_INVALID_CHAR を投げるので、RFC 5987 形式 (filename*) を併記する
+function contentDisposition(name) {
+  const ascii = String(name).replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
 const app = express();
-app.set('trust proxy', 'loopback'); // リバースプロキシからのX-Forwarded-*ヘッダーを信頼
+// リバースプロキシからの X-Forwarded-* ヘッダーを信頼する範囲。
+// 既定は同じマシン上のプロキシ (loopback) のみ。別ホストの nginx 等を前段に置く場合は
+// config.json の trustProxy にそのアドレス (例: "10.0.0.5" や "loopback, 10.0.0.0/8") を書く
+app.set('trust proxy', appConfig.trustProxy ?? 'loopback');
 
 // ─── 共通JSONパーサー（必要なエンドポイントのみで個別適用） ───
 // /v1/* (LLMプロキシ) 等では使わない。bodyを再ストリームする必要があるため。
@@ -2134,15 +2226,30 @@ server.timeout = 0;  // ソケットタイムアウト無効化（長いLLM応�
 log('-', `[起動] HTTPサーバー設定: maxHeaderSize=${SERVER_OPTS.maxHeaderSize}, requestTimeout=${server.requestTimeout}ms, headersTimeout=${server.headersTimeout}ms`);
 
 // ─── WebSocket: 対話的Python実行 ───
-const wss = new WebSocketServer({ server, path: '/ws/python' });
+// WebSocket には同一オリジン制約が無いので、ブラウザが付ける Origin をここで確かめる。
+// 確かめないと、パスワード未設定 (既定) の環境では、利用者がたまたま開いた別サイトの
+// ページから ws://localhost:3000/ws/python に繋いで任意の Python を実行できてしまう
+// (パスワード設定時は Cookie が SameSite=Strict なので元々届かない)。
+// Origin を付けないクライアント (ブラウザ以外) は従来どおり通す
+const wss = new WebSocketServer({
+  server,
+  path: '/ws/python',
+  verifyClient: ({ origin, req }) => {
+    if (!origin) return true;
+    try {
+      const originHost = new URL(origin).host;
+      const hosts = [req.headers.host, req.headers['x-forwarded-host']]
+        .filter(Boolean).map(h => String(h).split(',')[0].trim());
+      return hosts.includes(originHost);
+    } catch { return false; }
+  },
+});
 
 wss.on('connection', (ws, req) => {
   const ip = getIP(req);
   // 認証チェック（パスワード設定時）
   if (appConfig.password) {
-    const cookieToken = (req.headers.cookie || '').split(';')
-      .map(c => c.trim())
-      .find(c => c.startsWith('wz_session='))?.split('=')[1];
+    const cookieToken = getSessionCookie(req);
     if (!isValidSession(cookieToken)) {
       log(ip, 'WS AUTH failed');
       ws.close(1008, 'Unauthorized');
@@ -2387,7 +2494,7 @@ function ddgSearch(query, maxResults = 5) {
 }
 
 // ─── ページ本文取得 (URL → テキスト) ───
-function fetchPageText(url, maxChars = 3000) {
+function fetchPageText(url, maxChars = 3000, redirectDepth = 0) {
   return new Promise((resolve) => {
     try {
       const u = new URL(url);
@@ -2406,11 +2513,13 @@ function fetchPageText(url, maxChars = 3000) {
       }, (res) => {
         // リダイレクト対応（3xx）
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          const redirectUrl = res.headers.location.startsWith('http')
-            ? res.headers.location
-            : u.origin + res.headers.location;
           res.destroy();
-          return resolve(fetchPageText(redirectUrl, maxChars));
+          // A→B→A のようなリダイレクトループで再帰が止まらなくなるのを防ぐ
+          if (redirectDepth >= 5) return resolve('');
+          let redirectUrl;
+          try { redirectUrl = new URL(res.headers.location, url).toString(); }   // 相対・//host 形式も解決
+          catch { return resolve(''); }
+          return resolve(fetchPageText(redirectUrl, maxChars, redirectDepth + 1));
         }
         const contentType = res.headers['content-type'] || '';
         if (!contentType.includes('text/html') && !contentType.includes('text/plain')) {
@@ -2536,16 +2645,19 @@ app.get('/transcribe/health', requireAuth, (req, res) => {
   }
   const host = appConfig.transcribe.host || '127.0.0.1';
   const port = appConfig.transcribe.port || 11500;
+  // timeout → destroy → error の順に両方のハンドラが走るので、応答は1回だけにする
+  // (2回目の res.json は ERR_HTTP_HEADERS_SENT を投げ、イベントハンドラ内なのでプロセスが落ちる)
+  const reply = (obj) => { if (!res.headersSent) res.json(obj); };
   const r = http.get({ hostname: host, port, path: '/health', timeout: 3000 }, (proxyRes) => {
     let data = '';
     proxyRes.on('data', d => data += d);
     proxyRes.on('end', () => {
-      try { res.json({ enabled: true, ...JSON.parse(data) }); }
-      catch { res.json({ enabled: true, status: 'unknown' }); }
+      try { reply({ enabled: true, ...JSON.parse(data) }); }
+      catch { reply({ enabled: true, status: 'unknown' }); }
     });
   });
-  r.on('error', () => res.json({ enabled: true, status: 'offline' }));
-  r.on('timeout', () => { r.destroy(); res.json({ enabled: true, status: 'timeout' }); });
+  r.on('error', () => reply({ enabled: true, status: 'offline' }));
+  r.on('timeout', () => { reply({ enabled: true, status: 'timeout' }); r.destroy(); });
 });
 
 // ─── チャットテンプレート互換: 途中の system メッセージの正規化 ───
@@ -2650,6 +2762,9 @@ function proxyToLlama(targetHost, targetPort, pathPrefix, isChatProxy) {
         }
       }
       chatLastUsed = Date.now();
+      // 応答が終わる (または切断される) まで「使用中」として数える
+      chatActiveRequests++;
+      res.once('close', () => { chatActiveRequests--; chatLastUsed = Date.now(); });
     } else {
       // Embeddingプロキシ: アイドルアンロード後なら起動を待ってから処理を続行
       if (!embedProc) {
@@ -2703,8 +2818,14 @@ function proxyToLlama(targetHost, targetPort, pathPrefix, isChatProxy) {
         res.writeHead(proxyRes.statusCode, headers);
         proxyRes.pipe(res, { end: true });
       });
+      // ブラウザ側の停止 (AbortController)・タブを閉じる等でクライアントが切れたら、
+      // llama-server への接続も切って生成を止める。切らないと llama-server は
+      // 最後まで生成を続け、-np 1 では次のリクエストがその完了を待たされる
+      // (「停止したのに次の質問がなかなか始まらない」)
+      res.on('close', () => { if (!res.writableFinished) proxyReq.destroy(); });
 
       proxyReq.on('error', (err) => {
+        if (res.destroyed && !res.writableFinished) return;   // クライアント切断に伴う中断
         log(ip, `ERROR ${targetPath} ${err.message}`);
         if (!res.headersSent) {
           res.status(502).json({ error: 'llama-server に接続できません: ' + err.message });
@@ -3201,7 +3322,13 @@ app.post('/orchestra/run', requireAuth, jsonParser, async (req, res) => {
   // 注意: req の 'close' は「ボディを読み終えた時」にも発火するため切断判定に使えない
   // （POSTボディをパースした直後に true になり、以降のイベントが全て捨てられてしまう）。
   // レスポンス側の 'close' なら、切断か res.end() のどちらかでしか発火しない。
-  res.on('close', () => { clientGone = true; });
+  // 切断 (停止ボタン・タブを閉じる) されたらワークフローも止める。
+  // 送信を止めるだけだと、残りの全ノードが最後まで走って GPU を使い続ける
+  const runAbort = new AbortController();
+  res.on('close', () => {
+    clientGone = true;
+    if (!res.writableFinished) runAbort.abort();
+  });
 
   const send = (ev) => {
     if (clientGone || res.writableEnded) return;
@@ -3210,6 +3337,7 @@ app.post('/orchestra/run', requireAuth, jsonParser, async (req, res) => {
 
   try {
     await orchestrator.runWorkflow({
+      signal: runAbort.signal,
       workflow: wf,
       query,
       history: Array.isArray(history) ? history.filter(m => m && m.role && typeof m.content === 'string') : [],
@@ -3514,7 +3642,7 @@ app.post('/tts', requireAuth, jsonParser, async (req, res) => {
   // 2. 一致しなければ voice 文字列を「フリーなテキスト記述」とみなし caption に回す
   const presets = Array.isArray(appConfig.ttsVoices) ? appConfig.ttsVoices : [];
   let voiceId = cfg.defaultVoice || 'sample';
-  let caption = (instructions || '').trim();
+  let caption = (typeof instructions === 'string' ? instructions : '').trim();
 
   if (voice && typeof voice === 'string') {
     const preset = presets.find(v => v.name === voice || v.voiceId === voice);
@@ -3527,7 +3655,7 @@ app.post('/tts', requireAuth, jsonParser, async (req, res) => {
     }
   }
 
-  const responseFormat = (format || cfg.defaultFormat || 'wav').toLowerCase();
+  const responseFormat = String(format || cfg.defaultFormat || 'wav').toLowerCase();
   const reqSpeed = Number(speed) || Number(cfg.defaultSpeed) || 1.0;
 
   // ── サーバーのオンデマンド起動（command 設定時のみ） ──
@@ -4126,17 +4254,23 @@ app.post('/tuning/jobs', requireAuth, jsonParser, async (req, res) => {
   res.json({ ok: true, jobId });
 });
 
+// jobId のバリデーション (パストラバーサル防止)。/tuning/jobs/:id 配下の全ルートに掛ける。
+// Express は %2F を / に戻して params に入れるので、ここで弾かないと
+// /tuning/jobs/..%2F..%2F/artifacts/config.json のような指定でジョブ置き場の外
+// (config.json やアプリ外のファイル) を読み書きできてしまう
+app.use('/tuning/jobs/:id', (req, res, next) => {
+  if (!/^[a-zA-Z0-9_-]+$/.test(req.params.id)) return res.status(400).json({ error: '無効なジョブID' });
+  next();
+});
+
 // ジョブログ取得
 app.get('/tuning/jobs/:id/log', requireAuth, (req, res) => {
   const jobId = req.params.id;
-  // jobId のバリデーション (パストラバーサル防止)
-  if (!/^[a-zA-Z0-9_-]+$/.test(jobId)) return res.status(400).json({ error: '無効なジョブID' });
   const logPath = path.join(TUNING_RUNS_DIR, jobId, 'training.log');
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
   // ログファイルがまだ作られていない (学習開始直後等) は空文字を返す
   // 404にするとフロント側が「ログ読み込み中」のまま固まるため
-  if (!fs.existsSync(logPath)) return res.status(200).send('');
-  fs.createReadStream(logPath).pipe(res);
+  if (!streamFile(res, logPath)) res.status(200).send('');
 });
 
 // ジョブ中断
@@ -4407,9 +4541,8 @@ app.post('/tuning/jobs/:id/postprocess', requireAuth, jsonParser, (req, res) => 
 app.get('/tuning/jobs/:id/postprocess-log', requireAuth, (req, res) => {
   const jobId = req.params.id;
   const logPath = path.join(TUNING_RUNS_DIR, jobId, 'postprocess.log');
-  if (!fs.existsSync(logPath)) return res.status(404).json({ error: 'ログがありません' });
   res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  fs.createReadStream(logPath).pipe(res);
+  if (!streamFile(res, logPath)) res.status(404).json({ error: 'ログがありません' });
 });
 
 // 後処理停止
@@ -4452,9 +4585,11 @@ app.get('/tuning/jobs/:id/artifacts/:name', requireAuth, (req, res) => {
     return res.status(400).json({ error: 'Invalid name' });
   }
   const fp = path.join(TUNING_RUNS_DIR, jobId, name);
-  if (!fs.existsSync(fp)) return res.status(404).json({ error: 'Not found' });
-  res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
-  fs.createReadStream(fp).pipe(res);
+  res.setHeader('Content-Disposition', contentDisposition(name));
+  if (!streamFile(res, fp)) {
+    res.removeHeader('Content-Disposition');
+    res.status(404).json({ error: 'Not found' });
+  }
 });
 
 // ─── GPU ステータス (SSE) ───
@@ -4955,29 +5090,51 @@ function hashPassword(plain) {
 }
 
 // ─── 認証ミドルウェア ───
-function requireAuth(req, res, next) {
-  if (!appConfig.password) return next(); // パスワード未設定なら認証不要
-  // 1. CookieまたはX-Auth-Tokenヘッダー (ブラウザ用セッション)
-  const cookieToken = (req.headers.cookie || '').split(';')
-    .map(c => c.trim())
-    .find(c => c.startsWith('wz_session='))?.split('=')[1];
-  const headerToken = req.headers['x-auth-token'];
-  const token = cookieToken || headerToken;
-  if (isValidSession(token)) return next();
-  // 2. Authorization: Bearer <token> (API トークン、Python等の外部呼び出し用)
+// リクエストの認証方法を判定する。
+//   'open'    … パスワード未設定 (認証不要)
+//   'session' … ブラウザのセッション (Cookie / X-Auth-Token)
+//   オブジェクト … API トークン (ml.apiTokens の1件。Authorization: Bearer)
+//   null      … 未認証
+function authenticateRequest(req) {
+  if (!appConfig.password) return 'open';
+  if (isValidSession(getSessionCookie(req) || req.headers['x-auth-token'])) return 'session';
   const authHeader = req.headers.authorization || '';
   if (authHeader.startsWith('Bearer ')) {
     const apiToken = authHeader.slice(7).trim();
     if (apiToken) {
-      const tokens = appConfig.ml?.apiTokens || [];
-      const tokenObj = tokens.find(t => t && t.token === apiToken);
-      if (tokenObj) {
-        req.apiToken = tokenObj;  // ルートで権限チェックできる (req.apiToken.permissions)
-        return next();
-      }
+      const tokenObj = (appConfig.ml?.apiTokens || []).find(t => t && t.token === apiToken);
+      if (tokenObj) return tokenObj;
     }
   }
-  res.status(401).json({ error: '認証が必要です' });
+  return null;
+}
+
+// このルートに権限チェック (requirePermission) が付いているか。
+// ルート (app.get 等) に並べたミドルウェアは req.route.stack から見える
+function routeChecksPermission(req) {
+  return ((req.route && req.route.stack) || []).some(l => l.handle && l.handle.isPermissionCheck);
+}
+
+// 認証必須。ブラウザのセッションは全ルートに入れる。
+// API トークンは「権限チェック (requirePermission) の付いたルート」にだけ入れる。
+// 権限チェックの無いルート (設定の読み書き・再起動・ファイル操作・チャット履歴・
+// チューニング・モデル管理など、画面専用の管理 API) は、全権限 "*" のトークンに限る。
+// 以前はトークンが1つでも一致すれば通していたため、"ml:read" だけを渡した相手が
+// GET /config/raw (パスワードハッシュ・全トークン・各種キー) を読み、POST /config/raw や
+// /restart まで呼べた
+function requireAuth(req, res, next) {
+  const who = authenticateRequest(req);
+  if (!who) return res.status(401).json({ error: '認証が必要です' });
+  if (typeof who === 'object') {
+    req.apiToken = who;  // ルートで権限チェックできる (req.apiToken.permissions)
+    const perms = normalizeApiPermissions(who.permissions);
+    if (!perms.includes('*') && !routeChecksPermission(req)) {
+      return res.status(403).json({
+        error: `この API は権限を絞った API トークンでは使えません (全権限 "*" のトークンか、ブラウザのログインが必要です。現在のトークンの権限: ${perms.join(', ') || 'none'})`,
+      });
+    }
+  }
+  next();
 }
 
 // config の permissions は配列が正 (["ml:read", "ml:write"]) だが、手書きの config.json で
@@ -4994,7 +5151,7 @@ function normalizeApiPermissions(perms) {
 // API トークンの権限チェック (Cookie セッションは全権限あり)
 // 使い方: app.post('/path', requireAuth, requirePermission('ml:write'), handler)
 function requirePermission(perm) {
-  return (req, res, next) => {
+  const check = (req, res, next) => {
     // Cookie セッション (req.apiToken なし) は全権限とみなす
     if (!req.apiToken) return next();
     const perms = normalizeApiPermissions(req.apiToken.permissions);
@@ -5002,6 +5159,24 @@ function requirePermission(perm) {
     return res.status(403).json({
       error: `権限 "${perm}" が必要です (現在のトークンの権限: ${perms.join(', ') || 'none'})`,
     });
+  };
+  check.isPermissionCheck = true;   // requireAuth が「権限チェック付きのルート」と見分ける印
+  return check;
+}
+
+// 必要な権限がリクエストの中身で決まるルート用の印 (ハンドラ内で requirePermission を呼ぶ)。
+// これ自体は何もしないが、並べておくと requireAuth が権限チェック付きのルートとして扱う
+const permissionCheckedInHandler = Object.assign((req, res, next) => next(), { isPermissionCheck: true });
+
+// app.use() で配下をまとめて守る時用 (認証 + 権限チェックを1つにしたもの)。
+// app.use() のミドルウェアはルートではないので、requireAuth からは後続の権限チェックが見えない
+function requireAuthWithPermission(perm) {
+  const check = requirePermission(perm);
+  return (req, res, next) => {
+    const who = authenticateRequest(req);
+    if (!who) return res.status(401).json({ error: '認証が必要です' });
+    if (typeof who === 'object') req.apiToken = who;
+    check(req, res, next);
   };
 }
 
@@ -5011,9 +5186,19 @@ app.get('/config', (req, res) => {
   //             git の repos (トークン・URL・サーバー上のパス)。詳細は認証後に /git/status から取る
   //             cloudLlm の apiKey / baseUrl / extraHeaders(機密)
   // model3d は command/args/env (機密) を含むので丸ごと出さない (UI は model3dGen だけ見る)
-  const { password, llamaServer, embeddingModel, ml, irodoriTts, model3d: _model3dCfg, googleDrive, git: gitCfg, cloudLlm: cloudLlmCfg, ocr: ocrCfg, htmlRag: htmlRagCfg, ...rest } = appConfig;
+  // sslPassphrase (TLS 秘密鍵のパスフレーズ) / hfToken / 各 env (HF_TOKEN 等を書く場所) /
+  // trustProxy も、認証前に取れるこの応答には載せない
+  const { password, sslPassphrase: _ssl, hfToken: _hf, tuningEnv: _tuningEnv, trustProxy: _trustProxy,
+    llamaServer, embeddingModel, ml, irodoriTts, model3d: _model3dCfg, googleDrive, git: gitCfg, cloudLlm: cloudLlmCfg, ocr: ocrCfg, htmlRag: htmlRagCfg, ...rest } = appConfig;
+  const withoutEnv = (o) => {
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return o;
+    const { env, ...others } = o;
+    return others;
+  };
   const safeConfig = {
     ...rest,
+    tuning: withoutEnv(rest.tuning),
+    stableDiffusion: withoutEnv(rest.stableDiffusion),
     // llamaServer情報は最小限のみ
     llamaServer: { chatPort: llamaServer.chatPort, embeddingPort: llamaServer.embeddingPort },
     // ml は enabled のみ公開、apiTokens(機密)は出さない
@@ -5087,9 +5272,7 @@ app.get('/config', (req, res) => {
 
   // 既存セッションCookieが有効かどうかを判定
   if (password) {
-    const cookieToken = (req.headers.cookie || '').split(';')
-      .map(c => c.trim())
-      .find(c => c.startsWith('wz_session='))?.split('=')[1];
+    const cookieToken = getSessionCookie(req);
     safeConfig.authenticated = !!(cookieToken && isValidSession(cookieToken));
   } else {
     safeConfig.authenticated = true;
@@ -6224,7 +6407,7 @@ app.get('/git/tool-defs', requireAuth, requireGit, requirePermission('git:read')
 
 // 通常チャットの LLM ツール実行。ブラウザは tool_call をそのまま投げ、LLM 向けテキストを受け取る
 // (agent_proxy と同じ executeTool を通すので、両者の動きと権限チェックが揃う)
-app.post('/git/tool', requireAuth, requireGit, jsonParser, (req, res, next) => {
+app.post('/git/tool', requireAuth, permissionCheckedInHandler, requireGit, jsonParser, (req, res, next) => {
   const name = String(req.body?.name || '');
   const meta = GIT_TOOL_META[name];
   if (!meta) return res.status(400).json({ error: `未知の Git ツール: ${name}` });
@@ -6517,49 +6700,32 @@ app.post('/settings', requireAuth, jsonParser, (req, res) => {
 });
 
 // ─── チャット履歴保存 ───
+// 保存・一覧・削除の実体は system/chat/chat_store.js (一覧キャッシュ・アトミック書き込み)
 const CHATS_DIR = process.env.CHATS_DIR || path.join(__dirname, 'chats');
-if (!fs.existsSync(CHATS_DIR)) fs.mkdirSync(CHATS_DIR, { recursive: true });
+const chatStore = createChatStore(CHATS_DIR);
 
-// 一覧取得
-// チャットIDのサニタイズ（パストラバーサル防止）
-function sanitizeChatId(id) {
-  if (!id || typeof id !== 'string') return null;
-  // 英数字・ハイフン・アンダースコアのみ許可
-  if (!/^[a-zA-Z0-9_-]+$/.test(id)) return null;
-  if (id.length > 64) return null;
-  return id;
+// :id を検証して req.chatId に入れる。不正な ID は 400 (パストラバーサル防止)
+function requireChatId(req, res, next) {
+  const id = sanitizeChatId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid chat id' });
+  req.chatId = id;
+  next();
 }
 
+// 一覧取得
 app.get('/chats', requireAuth, (req, res) => {
   try {
-    const files = fs.readdirSync(CHATS_DIR).filter(f => f.endsWith('.json'));
-    const list = files.map(f => {
-      try {
-        const data = JSON.parse(fs.readFileSync(path.join(CHATS_DIR, f), 'utf-8'));
-        return {
-          id: f.replace('.json', ''),
-          title: data.title || '無題',
-          updatedAt: data.updatedAt || data.createdAt || '',
-          messageCount: (data.messages || []).length,
-          docCount: (data.documents || []).length,
-        };
-      } catch { return null; }
-    }).filter(Boolean);
-    list.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
-    res.json(list);
+    res.json(chatStore.list());
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
 });
 
 // 1件取得
-app.get('/chats/:id', requireAuth, (req, res) => {
-  const id = sanitizeChatId(req.params.id);
-  if (!id) return res.status(400).json({ error: 'Invalid chat id' });
-  const file = path.join(CHATS_DIR, `${id}.json`);
-  if (!fs.existsSync(file)) return res.status(404).json({ error: 'Not found' });
+app.get('/chats/:id', requireAuth, requireChatId, (req, res) => {
   try {
-    const data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    const data = chatStore.get(req.chatId);
+    if (!data) return res.status(404).json({ error: 'Not found' });
     res.json(data);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -6567,36 +6733,21 @@ app.get('/chats/:id', requireAuth, (req, res) => {
 });
 
 // 保存（新規 or 上書き）
-app.post('/chats/:id', requireAuth, jsonParser, (req, res) => {
-  const ip = getIP(req);
-  const id = sanitizeChatId(req.params.id);
-  if (!id) return res.status(400).json({ error: 'Invalid chat id' });
-  const file = path.join(CHATS_DIR, `${id}.json`);
+app.post('/chats/:id', requireAuth, requireChatId, jsonParser, (req, res) => {
   try {
-    const payload = {
-      ...req.body,
-      id,
-      updatedAt: new Date().toISOString(),
-    };
-    if (!payload.createdAt) payload.createdAt = payload.updatedAt;
-    fs.writeFileSync(file, JSON.stringify(payload, null, 2), 'utf-8');
-    log(ip, `CHAT SAVE ${id} (${(payload.messages || []).length} msgs)`);
-    res.json({ ok: true, id });
+    const saved = chatStore.save(req.chatId, req.body);
+    log(getIP(req), `CHAT SAVE ${req.chatId} (${(saved.messages || []).length} msgs)`);
+    res.json({ ok: true, id: req.chatId });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
 });
 
 // 削除
-app.delete('/chats/:id', requireAuth, (req, res) => {
-  const ip = getIP(req);
-  const id = sanitizeChatId(req.params.id);
-  if (!id) return res.status(400).json({ error: 'Invalid chat id' });
-  const file = path.join(CHATS_DIR, `${id}.json`);
-  if (!fs.existsSync(file)) return res.status(404).json({ error: 'Not found' });
+app.delete('/chats/:id', requireAuth, requireChatId, (req, res) => {
   try {
-    fs.unlinkSync(file);
-    log(ip, `CHAT DELETE ${id}`);
+    if (!chatStore.remove(req.chatId)) return res.status(404).json({ error: 'Not found' });
+    log(getIP(req), `CHAT DELETE ${req.chatId}`);
     res.json({ ok: true });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -6610,8 +6761,8 @@ app.get('/plots/*', requireAuth, (req, res) => {
   const PLOTS_DIR = path.join(__dirname, 'public', 'plots');
   // パストラバーサル防止
   const abs = path.resolve(PLOTS_DIR, relativePath);
-  if (!abs.startsWith(PLOTS_DIR)) return res.status(400).json({ error: 'Invalid path' });
-  if (!fs.existsSync(abs)) return res.status(404).json({ error: 'Not found' });
+  // PLOTS_DIR + 区切り文字で比べる (startsWith(PLOTS_DIR) だけだと public/plots-x/ も通る)
+  if (!abs.startsWith(PLOTS_DIR + path.sep)) return res.status(400).json({ error: 'Invalid path' });
   const ext = path.extname(abs).toLowerCase();
   const mimes = {
     '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
@@ -6619,7 +6770,13 @@ app.get('/plots/*', requireAuth, (req, res) => {
   };
   res.setHeader('Content-Type', mimes[ext] || 'application/octet-stream');
   res.setHeader('Cache-Control', 'private, max-age=300');
-  fs.createReadStream(abs).pipe(res);
+  // SVG はスクリプトを含められる。直接開かれても動かないようにする
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (ext === '.svg') res.setHeader('Content-Security-Policy', 'sandbox');
+  if (!streamFile(res, abs)) {
+    res.removeHeader('Content-Type');
+    res.status(404).json({ error: 'Not found' });
+  }
 });
 
 // ─── 永続RAG管理ファイルの配信（認証必須） ───
@@ -6642,7 +6799,12 @@ app.get('/uploads/ragfiles/*', requireAuth, (req, res) => {
   };
   res.setHeader('Content-Type', mimes[ext] || 'application/octet-stream');
   res.setHeader('Cache-Control', 'private, max-age=60');
-  fs.createReadStream(abs).pipe(res);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  // 取り込んだ HTML は外部サイトの中身そのまま (未サニタイズ)。このサーバーの
+  // オリジンでスクリプトが動くと、ログイン済みのセッションで /config/raw の読み出しや
+  // API 操作ができてしまう (格納型 XSS)。sandbox で別オリジン扱い・スクリプト無効にして表示する
+  if (ext === '.html' || ext === '.htm') res.setHeader('Content-Security-Policy', 'sandbox');
+  if (!streamFile(res, abs)) res.status(404).end();
 });
 
 // ════════════════════════════════════════════════
@@ -6676,7 +6838,7 @@ const model3dFileUrl = (req, id, name) => `${req.protocol}://${req.get('host')}/
 // Meshy 互換 API: /openapi/v2/text-to-3d, /openapi/v1/image-to-3d (作成・取得・一覧・削除・SSE)
 // Meshy のクライアントは base URL を https://<host>:3000 にし、API キーに
 // ml.apiTokens のトークン (権限 model3d:generate または *) を渡せばそのまま使える
-app.use('/openapi', requireAuth, requirePermission('model3d:generate'));
+app.use('/openapi', requireAuthWithPermission('model3d:generate'));
 app.use(model3d.createMeshyRouter({
   jsonParser,
   ownerOf: model3dOwnerOf,
@@ -6730,13 +6892,25 @@ app.post('/model3d/unload', requireAuth, async (req, res) => {
 // Ctrl+F5 でも取り直されないことがある)。no-cache を明示して毎回 ETag で
 // 確認させる。変わっていなければ 304 が返るだけなので転送量は増えない。
 const NO_CACHE_EXT = /\.(jsx|js|css|html)$/i;
+const publicStatic = express.static(path.join(__dirname, 'public'), {
+  setHeaders: (res, filePath) => {
+    if (NO_CACHE_EXT.test(filePath)) res.setHeader('Cache-Control', 'no-cache');
+  },
+});
+// 認証付きの専用ルート (/plots/*, /uploads/ragfiles/*) が守っている場所か。
+// ルートの一致判定は生のパス文字列で行われるが、express.static はデコード・正規化
+// してからファイルを探す。そのため /%70lots/x.png や /uploads//ragfiles/x.md のように
+// 表記を変えると、専用ルートには一致しないまま静的配信が中身を返してしまう (認証バイパス)。
+// 静的配信と同じ解釈 (デコード → 正規化) をしてから判定する
+function isProtectedStaticPath(reqPath) {
+  let p;
+  try { p = decodeURIComponent(reqPath); } catch { return true; }
+  p = path.posix.normalize(p.replace(/\\/g, '/')).toLowerCase();
+  return /^\/(plots|uploads\/ragfiles)(\/|$)/.test(p);
+}
 app.use((req, res, next) => {
-  if (req.path.startsWith('/plots/')) return next();
-  express.static(path.join(__dirname, 'public'), {
-    setHeaders: (res, filePath) => {
-      if (NO_CACHE_EXT.test(filePath)) res.setHeader('Cache-Control', 'no-cache');
-    },
-  })(req, res, next);
+  if (isProtectedStaticPath(req.path)) return next();
+  publicStatic(req, res, next);
 });
 
 // ═══════════════════════════════════════════════════════════════════
@@ -6889,6 +7063,13 @@ function isSafeReadOnlySql(sql) {
   // 書き込み・スキーマ変更系のキーワード禁止
   const forbidden = /\b(insert|update|delete|drop|create|alter|attach|copy|export|import|truncate|grant|revoke|pragma|set|call|execute|prepare)\b/;
   if (forbidden.test(s)) return false;
+  // サーバー上のファイルや外部を読むテーブル関数も拒否する。
+  // SELECT でも read_text('config.json') や read_csv_auto('/etc/passwd') で
+  // 任意のファイル (パスワードハッシュ・API トークン・各種キー) を読めてしまう
+  if (/\b(read_[a-z0-9_]+|glob|[a-z0-9_]+_scan|sniff_csv|install|load|getenv|current_setting)\s*\(/.test(s)) return false;
+  // FROM 'file.csv' / JOIN "dir/x.parquet" のようにファイルを直接テーブルとして読む書き方
+  if (/\b(from|join)\s+'/.test(s)) return false;
+  if (/\b(from|join)\s+"[^"]*[\/.][^"]*"/.test(s)) return false;
   return true;
 }
 
@@ -7045,16 +7226,14 @@ app.post('/ml/datasets/import/csv', requireAuth, requirePermission('ml:write'), 
   const tmpFile = path.join(ML_DIR, `_import_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.csv`);
   try {
     fs.writeFileSync(tmpFile, csvContent, 'utf-8');
-    if (mode === 'replace') {
-      await mlExec(`DROP TABLE IF EXISTS "${tableName}"`);
-    }
     const exists = (await mlQuery(`
       SELECT COUNT(*) AS c FROM duckdb_tables()
       WHERE schema_name = 'main' AND table_name = ?
     `, [tableName]))[0].c;
-    if (Number(exists) === 0) {
-      // 新規作成
-      await mlExec(`CREATE TABLE "${tableName}" AS SELECT * FROM read_csv_auto('${tmpFile.replace(/'/g, "''")}')`);
+    if (mode === 'replace' || Number(exists) === 0) {
+      // 新規作成 / 置き換え。先に DROP してから作ると、読み込みが失敗した時 (型の不一致等) に
+      // 元のテーブルだけが消える。CREATE OR REPLACE は成功した時にだけ入れ替わる
+      await mlExec(`CREATE OR REPLACE TABLE "${tableName}" AS SELECT * FROM read_csv_auto('${tmpFile.replace(/'/g, "''")}')`);
     } else {
       // 追記 (列構造が一致している前提)
       await mlExec(`INSERT INTO "${tableName}" SELECT * FROM read_csv_auto('${tmpFile.replace(/'/g, "''")}')`);
@@ -7140,6 +7319,10 @@ app.post('/ml/datasets/import/api', requireAuth, requirePermission('ml:write'), 
         ...headers,
       },
       timeout: 30000,
+      // ホスト名の文字列だけでなく、接続直前の解決先アドレスも検査する
+      // (プライベートアドレスに解決される公開DNS名・DNSリバインディング対策)
+      agent: false,
+      ...(allowPrivateNetwork ? {} : { lookup: guardedLookup }),
     };
     let reqBody = '';
     if (body !== undefined && body !== null) {
@@ -7214,15 +7397,13 @@ app.post('/ml/datasets/import/api', requireAuth, requirePermission('ml:write'), 
     // ─── 4. 一時 JSON ファイル (1行1オブジェクト = NDJSON) に書き出し → DuckDB が型推論 ───
     fs.writeFileSync(tmpFile, flatRows.map(r => JSON.stringify(r)).join('\n'), 'utf-8');
 
-    if (mode === 'replace') {
-      await mlExec(`DROP TABLE IF EXISTS "${tableName}"`);
-    }
     const exists = (await mlQuery(`
       SELECT COUNT(*) AS c FROM duckdb_tables()
       WHERE schema_name = 'main' AND table_name = ?
     `, [tableName]))[0].c;
-    if (Number(exists) === 0) {
-      await mlExec(`CREATE TABLE "${tableName}" AS SELECT * FROM read_json_auto('${tmpFile.replace(/'/g, "''")}', format='newline_delimited')`);
+    if (mode === 'replace' || Number(exists) === 0) {
+      // 置き換えは CREATE OR REPLACE で (失敗時に元のテーブルを失わないため。CSV 側と同じ)
+      await mlExec(`CREATE OR REPLACE TABLE "${tableName}" AS SELECT * FROM read_json_auto('${tmpFile.replace(/'/g, "''")}', format='newline_delimited')`);
     } else {
       await mlExec(`INSERT INTO "${tableName}" SELECT * FROM read_json_auto('${tmpFile.replace(/'/g, "''")}', format='newline_delimited')`);
     }
@@ -7254,26 +7435,6 @@ app.post('/ml/datasets/import/api', requireAuth, requirePermission('ml:write'), 
     try { fs.unlinkSync(tmpFile); } catch {}
   }
 });
-
-// プライベートネットワーク判定 (SSRF対策)
-function isPrivateHostname(hostname) {
-  if (!hostname) return true;
-  const h = hostname.toLowerCase();
-  if (h === 'localhost' || h === '0.0.0.0' || h === '::1') return true;
-  // IPv4 アドレス判定
-  const ipv4 = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  if (ipv4) {
-    const [a, b] = [parseInt(ipv4[1]), parseInt(ipv4[2])];
-    if (a === 10) return true;                              // 10.0.0.0/8
-    if (a === 127) return true;                             // 127.0.0.0/8 (loopback)
-    if (a === 169 && b === 254) return true;                // 169.254.0.0/16 (link-local)
-    if (a === 172 && b >= 16 && b <= 31) return true;       // 172.16.0.0/12
-    if (a === 192 && b === 168) return true;                // 192.168.0.0/16
-  }
-  // IPv6 簡易判定
-  if (h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd')) return true;
-  return false;
-}
 
 // オブジェクトのフラット化 (ネストobject → ドット記法、配列はJSON文字列化)
 // 例: {user: {name: "Alice", age: 30}, tags: ["x"]}
@@ -7381,7 +7542,9 @@ app.get('/api-tokens', requireAuth, (req, res) => {
     name: t.name || '',
     // config に文字列 ("*" 等) で書かれていても必ず配列で返す (UIが .map するため)
     permissions: normalizeApiPermissions(t.permissions),
-    tokenPreview: t.token ? `${t.token.slice(0, 12)}...${t.token.slice(-4)}` : '',
+    // 先頭と末尾だけ見せる。短いトークン (手書きのもの) は「先頭12 + 末尾4」で
+    // 全文が見えてしまうので、十分長い時だけ見せる
+    tokenPreview: !t.token ? '' : (String(t.token).length >= 24 ? `${t.token.slice(0, 8)}...${t.token.slice(-4)}` : '********'),
     // フルトークンはセキュリティ上返さない (config.json または editconfig.html で確認)
   }));
   res.json({ tokens });
@@ -7404,13 +7567,13 @@ app.post('/ml/datasets/append', requireAuth, requirePermission('ml:write'), json
   if (rows.length > 10000) {
     return res.status(400).json({ error: '1リクエストあたり最大 10000 行までです (大量データはCSV/APIインポート推奨)' });
   }
-  // 各行をフラット化
-  const flatRows = rows.map(r => {
-    if (r === null || typeof r !== 'object' || Array.isArray(r)) {
-      throw new Error(`rows[].要素はオブジェクトである必要があります (受信した型: ${Array.isArray(r) ? 'array' : typeof r})`);
-    }
-    return flattenObject(r);
-  });
+  // 各行をフラット化 (不正な行は 400。ここで throw すると try の外なので応答が返らない)
+  const badRow = rows.findIndex(r => r === null || typeof r !== 'object' || Array.isArray(r));
+  if (badRow >= 0) {
+    const r = rows[badRow];
+    return res.status(400).json({ error: `rows[${badRow}] はオブジェクトである必要があります (受信した型: ${r === null ? 'null' : Array.isArray(r) ? 'array' : typeof r})` });
+  }
+  const flatRows = rows.map(r => flattenObject(r));
 
   const tmpFile = path.join(ML_DIR, `_append_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`);
   try {
@@ -7496,6 +7659,24 @@ function loadMlJobs() {
 function saveMlJobs(jobs) {
   fs.writeFileSync(ML_JOBS_FILE, JSON.stringify(jobs, null, 2), 'utf-8');
 }
+
+// サーバー起動時: 前回の実行中にサーバーが止まった学習ジョブは、記録が 'running' のまま
+// 残る (実プロセスは終了時に止めている)。そのままだと画面で永遠に「実行中」と出るので補正する。
+// ファインチューニング側の reconcileStaleJobs と同じ考え方
+(function reconcileStaleMlJobs() {
+  try {
+    const jobs = loadMlJobs();
+    let changed = false;
+    for (const j of jobs) {
+      if (j.status !== 'running') continue;
+      j.status = 'failed';
+      j.error = j.error || 'サーバーの停止により中断されました';
+      j.endedAt = j.endedAt || Date.now();
+      changed = true;
+    }
+    if (changed) { saveMlJobs(jobs); log('-', '[起動] 中断された ML 学習ジョブを補正しました'); }
+  } catch {}
+})();
 
 // モデル名検証 (テーブル名と同じルール)
 const isValidModelName = isValidTableName;
@@ -7798,10 +7979,15 @@ app.post('/ml/jobs/:id/stop', requireAuth, requirePermission('ml:write'), (req, 
     return res.status(404).json({ error: '実行中のジョブが見つかりません' });
   }
   try {
-    currentMlJob.proc.kill('SIGTERM');
+    // 止める対象はここで掴んでおく。タイマー発火時の currentMlJob を見ると、
+    // 3秒以内に始まった「次のジョブ」を SIGKILL してしまう。
+    // また proc.killed は「シグナルを送った」だけで true になるので、
+    // まだ生きているかは exitCode / signalCode で判定する
+    const proc = currentMlJob.proc;
+    proc.kill('SIGTERM');
     setTimeout(() => {
-      if (currentMlJob && currentMlJob.proc && !currentMlJob.proc.killed) {
-        try { currentMlJob.proc.kill('SIGKILL'); } catch {}
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try { proc.kill('SIGKILL'); } catch {}
       }
     }, 3000);
     log(ip, `[ML] ジョブ停止要求: ${jobId}`);
@@ -8599,19 +8785,23 @@ app.post('/ml/image/train', requireAuth, requirePermission('ml:write'), jsonPars
   const { spawn } = require('child_process');
   const proc = spawn(pythonCmd, argv, { cwd: __dirname, env: { ...process.env, PYTHONUNBUFFERED: '1' }, detached: true });
 
-  currentImageJob = { jobId, datasetName, modelName, baseModel: base, proc, log: [], startedAt: Date.now() };
+  // ジョブはローカル変数で掴む。python が見つからない等で spawn に失敗すると
+  // 'error' → 'close' の順に両方来るため、グローバルを 'error' で null にした後に
+  // 'close' が job.log を読んで null 参照で落ちていた (サーバーごと停止)
+  const job = { jobId, datasetName, modelName, baseModel: base, proc, log: [], startedAt: Date.now() };
+  currentImageJob = job;
   log(ip, `[画像学習] 開始: ${modelName} (データセット: ${datasetName}, ${annotated.length}枚, ${base})`);
 
-  proc.stdout.on('data', d => { currentImageJob.log.push(d.toString()); });
+  proc.stdout.on('data', d => { job.log.push(d.toString()); });
   proc.stderr.on('data', d => {
     // 進捗バー以外を記録
     const s = d.toString();
-    if (!/^\s*\d+%\|/.test(s)) currentImageJob.log.push(s);
+    if (!/^\s*\d+%\|/.test(s)) job.log.push(s);
   });
 
   proc.on('close', (code) => {
-    const fullLog = currentImageJob.log.join('');
-    const wasCancelled = currentImageJob.cancelled;  // キャンセルされたか
+    const fullLog = job.log.join('');
+    const wasCancelled = job.cancelled;  // キャンセルされたか
     // RESULT_JSON: の行を探して結果を取り出す
     let result = null;
     const m = fullLog.match(/RESULT_JSON:(.+)/);
@@ -8625,17 +8815,18 @@ app.post('/ml/image/train', requireAuth, requirePermission('ml:write'), jsonPars
       device: result?.device ?? null,
       note: result?.note ?? null,
       error: wasCancelled ? null : (result?.error ?? (code !== 0 ? `exit ${code}` : null)),
-      startedAt: currentImageJob.startedAt,
+      startedAt: job.startedAt,
       finishedAt: Date.now(),
       log: fullLog.slice(-5000),  // 末尾5000文字だけ保存
     });
     saveImageJobs(jobs);
     log('-', `[画像学習] 終了: ${modelName} (exit ${code}, ${wasCancelled ? 'cancelled' : (result?.status || 'failed')})`);
-    currentImageJob = null;
+    if (currentImageJob === job) currentImageJob = null;
   });
   proc.on('error', (err) => {
     log('-', `[画像学習] プロセスエラー: ${err.message}`);
-    currentImageJob = null;
+    job.log.push(`\nプロセスを起動できませんでした: ${err.message}\n`);   // 直後の 'close' が履歴に残す
+    if (currentImageJob === job) currentImageJob = null;
   });
 
   res.json({ ok: true, jobId });
@@ -9440,18 +9631,22 @@ app.post('/ml/image/keypoint/train', requireAuth, requirePermission('ml:write'),
   const { spawn } = require('child_process');
   const proc = spawn(pythonCmd, argv, { cwd: __dirname, env: { ...process.env, PYTHONUNBUFFERED: '1' }, detached: true });
 
-  currentKeypointJob = { jobId, datasetName, modelName, baseModel: base, proc, log: [], startedAt: Date.now() };
+  // ジョブはローカル変数で掴む。python が見つからない等で spawn に失敗すると
+  // 'error' → 'close' の順に両方来るため、グローバルを 'error' で null にした後に
+  // 'close' が job.log を読んで null 参照で落ちていた (サーバーごと停止)
+  const job = { jobId, datasetName, modelName, baseModel: base, proc, log: [], startedAt: Date.now() };
+  currentKeypointJob = job;
   log(ip, `[キーポイント学習] 開始: ${modelName} (データセット: ${datasetName}, ${annotated.length}枚, ${base})`);
 
-  proc.stdout.on('data', d => { currentKeypointJob.log.push(d.toString()); });
+  proc.stdout.on('data', d => { job.log.push(d.toString()); });
   proc.stderr.on('data', d => {
     const s = d.toString();
-    if (!/^\s*\d+%\|/.test(s)) currentKeypointJob.log.push(s);
+    if (!/^\s*\d+%\|/.test(s)) job.log.push(s);
   });
 
   proc.on('close', (code) => {
-    const fullLog = currentKeypointJob.log.join('');
-    const wasCancelled = currentKeypointJob.cancelled;
+    const fullLog = job.log.join('');
+    const wasCancelled = job.cancelled;
     let result = null;
     const m = fullLog.match(/RESULT_JSON:(.+)/);
     if (m) { try { result = JSON.parse(m[1]); } catch {} }
@@ -9464,17 +9659,18 @@ app.post('/ml/image/keypoint/train', requireAuth, requirePermission('ml:write'),
       device: result?.device ?? null,
       note: result?.note ?? null,
       error: wasCancelled ? null : (result?.error ?? (code !== 0 ? `exit ${code}` : null)),
-      startedAt: currentKeypointJob.startedAt,
+      startedAt: job.startedAt,
       finishedAt: Date.now(),
       log: fullLog.slice(-5000),
     });
     saveKeypointJobs(jobs);
     log('-', `[キーポイント学習] 終了: ${modelName} (exit ${code}, ${wasCancelled ? 'cancelled' : (result?.status || 'failed')})`);
-    currentKeypointJob = null;
+    if (currentKeypointJob === job) currentKeypointJob = null;
   });
   proc.on('error', (err) => {
     log('-', `[キーポイント学習] プロセスエラー: ${err.message}`);
-    currentKeypointJob = null;
+    job.log.push(`\nプロセスを起動できませんでした: ${err.message}\n`);   // 直後の 'close' が履歴に残す
+    if (currentKeypointJob === job) currentKeypointJob = null;
   });
 
   res.json({ ok: true, jobId });
@@ -10976,13 +11172,24 @@ app.post('/ml/rl/datasets/record', requireAuth, requirePermission('ml:write'), j
     const spec = getRlDatasetMeta(b.table) || {};
     const createIfMissing = b.createIfMissing !== false;
 
-    // 既存エピソードの続きから step を振る (クライアントが step を持たなくてよいように)
+    // 教師あり学習中・評価中なども DB は外部プロセスが握っている。ここで弾かないと、
+    // 下の step 採番が失敗 → 「表がまだ無い」とみなして step=0 から振り直し、
+    // 既存エピソードの観測フレーム (0000.png ...) を上書きしてしまう
+    const busy = mlDbBusyReason();
+    if (busy) return res.status(409).json({ error: busy });
+
+    // 既存エピソードの続きから step を振る (クライアントが step を持たなくてよいように)。
+    // 「表がまだ無い」と「問い合わせに失敗した」を区別する (後者を 0 扱いにしない)
     let step = 0;
-    try {
+    const tableExists = Number((await mlQuery(`
+      SELECT COUNT(*) AS c FROM duckdb_tables()
+      WHERE schema_name = 'main' AND table_name = ?
+    `, [b.table]))[0].c) > 0;
+    if (tableExists) {
       const r = await mlQuery(
         `SELECT COALESCE(MAX("step"), -1) + 1 AS next FROM "${b.table}" WHERE "episode" = ?`, [b.episode]);
       step = Number(r[0].next) || 0;
-    } catch { step = 0; }   // 表がまだ無い
+    }
 
     const epDir = path.join(RL_DATASETS_DIR, b.table, b.episode);
     const saved = [];
@@ -11844,6 +12051,9 @@ function runMlPredict(modelName, features) {
     });
     proc.on('error', (err) => { clearTimeout(timeout); reject(new Error(`推論プロセス起動失敗: ${err.message}`)); });
 
+    // Python が stdin を読む前に終了すると (モデルの読み込み失敗等) EPIPE が
+    // stdin の 'error' として届く。リスナーが無いとプロセスが落ちる (結果は close 側で返る)
+    proc.stdin.on('error', () => {});
     proc.stdin.write(JSON.stringify({ features: feats }));
     proc.stdin.end();
   });
@@ -11873,24 +12083,8 @@ app.post('/ml/models/:name/predict', requireAuth, requirePermission('ml:read'), 
 // uploads/ragfiles に置いた生成物を embedding 化して保存し、
 // agent_proxy の search_documents ツールから検索できるようにする。
 
-// テキストをチャンクに分割
-// ブラウザ側 chunkText と完全に同じロジック (overlap >= chunkSize でも無限ループしない)
-function ragChunkText(text, chunkSize = 500, overlap = 100) {
-  const chunks = [];
-  if (!text) return chunks;
-  const safeOverlap = Math.min(overlap, Math.floor(chunkSize / 2));
-  let start = 0;
-  while (start < text.length) {
-    const end = Math.min(start + chunkSize, text.length);
-    chunks.push(text.slice(start, end));
-    if (end >= text.length) break;
-    start += chunkSize - safeOverlap;
-  }
-  return chunks;
-}
-
-// チャンク分割 (開始オフセット付き)。ページ番号を引き当てるために位置が要る。
-// 分割ロジックそのものは ragChunkText と同一。
+// テキストをチャンクに分割 (開始オフセット付き)。ページ番号を引き当てるために位置が要る。
+// 分割ロジックはブラウザ側 chunkText と同じ (overlap >= chunkSize でも無限ループしない)。
 function ragChunkTextWithOffsets(text, chunkSize, overlap) {
   const out = [];
   if (!text) return out;
@@ -12305,7 +12499,9 @@ function requireEmbedding(req, res, next) {
 app.post('/rag/documents', requireAuth, requirePermission('ml:write'), requireEmbedding, jsonParser, async (req, res) => {
   const ip = getIP(req);
   const { filename, filenames } = req.body || {};
-  const targets = filenames || (filename ? [filename] : []);
+  // filenames が配列以外 (数値・オブジェクト) だと下の for...of が try の外で落ちる
+  const targets = (Array.isArray(filenames) ? filenames : (typeof filename === 'string' && filename ? [filename] : []))
+    .filter(f => typeof f === 'string' && f);
   if (targets.length === 0) {
     return res.status(400).json({ error: 'filename または filenames が必要です' });
   }

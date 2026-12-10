@@ -708,8 +708,13 @@ function createGoogleDrive({ getConfig, baseDir, log = () => {} }) {
     // 直下 + 明示フォルダ指定でカバーする)
     const root = c.rootFolderId;
     if (o.folderId) {
+      // フォルダ指定時も rootFolderId の制限を必ず掛ける。以前は指定があると配下チェックを
+      // 丸ごと飛ばしていたため、root 外のフォルダ ID を渡せば中身の一覧が取れ、
+      // 存在しないフォルダ名を渡すと (親の条件が付かず) ドライブ全体の検索結果が返っていた
       const fid = await resolveFolderId(o.folderId);
-      if (fid) clauses.push(`'${escapeQueryLiteral(fid)}' in parents`);
+      if (!fid) throw new Error(`フォルダが見つかりません: ${o.folderId}`);
+      await assertWithinRoot(fid);
+      clauses.push(`'${escapeQueryLiteral(fid)}' in parents`);
     }
 
     const pageSize = Math.min(Math.max(Number(o.pageSize) || c.defaultPageSize || 20, 1), 200);

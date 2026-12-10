@@ -1141,9 +1141,15 @@ function RagGenView({ showToast, reloadSamples }) {
     return () => clearInterval(t);
   }, []);
 
-  // 実行中ジョブの進捗はSSEで受ける (OCR/HTML登録画面と同じ方式)
-  const streamIds = jobs.filter(j => j.status === 'running' || j.status === 'pending')
-    .map(j => j.jobId).join(',');
+  // 実行中ジョブの進捗はSSEで受ける (OCR/HTML登録画面と同じ方式)。
+  // 購読は最大2本 (実行中を優先)。待ちのジョブが溜まった時に全部へ SSE を張ると、
+  // ブラウザの同一オリジン6接続の枠を使い切り、以降の fetch (一覧更新・キャンセル・
+  // 別タブのチャット) が待たされて固まる。購読していないジョブは上のポーリングで追従する
+  const MAX_JOB_STREAMS = 2;
+  const streamIds = [
+    ...jobs.filter(j => j.status === 'running'),
+    ...jobs.filter(j => j.status === 'pending'),
+  ].slice(0, MAX_JOB_STREAMS).map(j => j.jobId).join(',');
   useEffect(() => {
     if (!streamIds) return;
     const sources = streamIds.split(',').map(id => {

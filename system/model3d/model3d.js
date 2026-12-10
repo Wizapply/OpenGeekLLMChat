@@ -29,6 +29,7 @@ const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
 const express = require('express');
+const { guardedLookup } = require('../net/net_guard');
 
 const TERMINAL = new Set(['SUCCEEDED', 'FAILED', 'CANCELED']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -352,7 +353,15 @@ function createModel3dManager(deps) {
   function fetchBuffer(u, maxBytes, redirects = 3) {
     return new Promise((resolve, reject) => {
       const mod = u.protocol === 'https:' ? https : http;
-      const req = mod.get(u, { headers: { 'User-Agent': 'OpenGeekLLMChat-model3d' } }, (res) => {
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return reject(httpError(400, 'http / https 以外のURLからは取得できません'));
+      const guard = !cfg().allowPrivateNetwork;
+      const req = mod.get(u, {
+        headers: { 'User-Agent': 'OpenGeekLLMChat-model3d' },
+        // ホスト名の文字列だけでなく、接続直前の解決先アドレスも検査する
+        // (プライベートアドレスに解決される公開DNS名・DNSリバインディング対策)
+        agent: false,
+        ...(guard ? { lookup: guardedLookup } : {}),
+      }, (res) => {
         if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects > 0) {
           res.resume();
           let next;
@@ -373,14 +382,29 @@ function createModel3dManager(deps) {
         res.on('end', () => resolve(Buffer.concat(chunks)));
       });
       req.setTimeout(30000, () => req.destroy(httpError(400, '画像の取得がタイムアウトしました')));
-      req.on('error', (e) => reject(e.status ? e : httpError(400, `画像を取得できません: ${e.message}`)));
+      req.on('error', (e) => {
+        if (e.status) return reject(e);
+        if (e.code === 'EPRIVATEADDR') return reject(httpError(400, `LAN 内アドレスからの画像取得は許可されていません (model3d.allowPrivateNetwork): ${e.message}`));
+        reject(httpError(400, `画像を取得できません: ${e.message}`));
+      });
     });
   }
 
   // ─── タスク作成 ───
-  function enqueue(t) {
+  function assertQueueHasRoom() {
     const c = cfg();
     if (queue.length >= c.maxQueue) throw httpError(429, `待ち行列がいっぱいです (上限 ${c.maxQueue} 件)`);
+  }
+
+  function enqueue(t) {
+    try {
+      assertQueueHasRoom();
+    } catch (e) {
+      // saveInput で入力画像を書いた後に満杯で弾かれると、タスク記録の無いディレクトリが
+      // 消す手段のないまま残る (API を連打されるとディスクが埋まる)
+      try { fs.rmSync(taskDir(t.id), { recursive: true, force: true }); } catch {}
+      throw e;
+    }
     tasks.set(t.id, t);
     queue.push(t.id);
     emit(t);
@@ -463,6 +487,7 @@ function createModel3dManager(deps) {
   // Meshy: POST /openapi/v1/image-to-3d
   async function createImageTask(body, owner) {
     const b = body || {};
+    assertQueueHasRoom();   // 満杯なら画像 (最大20MB) を取りに行く前に断る
     const img = await loadImageInput(b.image_url);
     const t = baseTask({
       type: 'image-to-3d',

@@ -122,12 +122,15 @@
           return { decision: 'deny', reason: '破壊的ツールは allowedTools への登録が必要です' };
         }
         return { decision: 'allow', reason: 'acceptEdits' };
+      case 'bypassPermissions':
+        return { decision: 'allow', reason: 'bypassPermissions' };
       case 'default':
+      default:
+        // 知らないモード名 (綴り違いの "Plan" / "readonly" 等) は全許可ではなく確認ありに倒す。
+        // サーバー側 (harness.js) と同じ扱い。以前はここだけ全許可で、設定を書き間違えると
+        // 通常チャットでは git_push や gdrive_delete_file まで無確認で通っていた
         if (meta.readOnly || listed) return { decision: 'allow', reason: listed ? 'allowedTools' : '読み取り専用' };
         return { decision: 'ask', reason: '許可リスト外の書き込み系ツール' };
-      case 'bypassPermissions':
-      default:
-        return { decision: 'allow', reason: 'bypassPermissions' };
     }
   }
 

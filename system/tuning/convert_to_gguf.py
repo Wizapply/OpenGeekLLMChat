@@ -38,7 +38,6 @@ def find_llama_cpp():
     """llama.cpp のパスを推測"""
     candidates = [
         Path.home() / "llama.cpp",
-        Path("/home/wizapply-ai/llama.cpp"),
         Path("/opt/llama.cpp"),
     ]
     env = os.environ.get("LLAMA_CPP_DIR")
@@ -125,6 +124,12 @@ def main():
     if args.no_quantize:
         log("")
         log("--no-quantize 指定のため量子化をスキップします")
+        return
+    # F16 を指定された場合、量子化の出力先が Step 1 の F16 ファイルと同じパスになる
+    # (入力と出力が同じファイルで llama-quantize を実行して壊しうる)。変換済みなので何もしない
+    if args.quant.upper() in ("F16", "BF16"):
+        log("")
+        log(f"--quant {args.quant} は変換済みの F16 と同じため、量子化をスキップします")
         return
 
     # ─── Step 2: 量子化 ───

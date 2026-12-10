@@ -2525,6 +2525,45 @@ function CsvRegisterDialog({ data, onClose }) {
   );
 }
 
+// ─── チャットの保存まわりの純粋関数 ───
+
+// 新しいチャットID (時刻 + 乱数。URL /chat/<id> とファイル名に使う)
+function newChatId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+// 最初のユーザーメッセージからタイトルを作る (無ければ空文字)。
+// 先頭30文字、改行は空白に、複数空白は1つに。途中で切った時は省略記号を付ける
+function deriveChatTitle(msgs) {
+  const firstUser = (msgs || []).find(m => m.role === 'user');
+  const raw = (typeof firstUser?.content === 'string' ? firstUser.content : '').trim();
+  if (!raw || raw === '(画像を送信)') return '';
+  const flat = raw.replace(/\s+/g, ' ');
+  return flat.slice(0, 30) + (flat.length > 30 ? '…' : '');
+}
+
+// 生成を途中で止めた時、最後の assistant メッセージを「そのまま保存・再表示できる形」に
+// 整える。進行表示 (「ツール判断中...」・実行中のワークフロー・外部LLM待ち) を残すと、
+// 保存したチャットを開き直した時に、動いていない処理が動いているように見える。
+// 通常チャットの応答には interrupted の印を付け、「続きを生成」で再開できるようにする
+function settleInterruptedMessages(msgs) {
+  if (!Array.isArray(msgs) || msgs.length === 0) return msgs;
+  const last = msgs[msgs.length - 1];
+  if (!last || last.role !== 'assistant') return msgs;
+  const fixed = { ...last, agentStatus: null };
+  if (last.orchestra) {
+    if (last.orchestra.status === 'running') {
+      fixed.orchestra = { ...last.orchestra, status: 'done', error: last.orchestra.error || '生成を停止しました。' };
+    }
+  } else {
+    fixed.interrupted = true;
+  }
+  if (last.cloudLlm?.pending) fixed.cloudLlm = { ...last.cloudLlm, pending: false };
+  const copy = msgs.slice();
+  copy[copy.length - 1] = fixed;
+  return copy;
+}
+
 function App() {
   // ─── 認証 ───
   const [authenticated, setAuthenticated] = useState(false);
@@ -2601,7 +2640,39 @@ function App() {
     return currentModelCtx || 32768;
   })();
 
-  const [messages, setMessages] = useState([]);
+  const [messages, setMessagesRaw] = useState([]);
+  // ─── チャットの世代ガード ───
+  // 生成処理 (sendMessage など) は await をまたいで何十回も setMessages を呼ぶ。
+  // その途中でチャットを切り替えると、止めきれなかった処理 (中断できないツール実行の
+  // 後始末など) が「切り替えた後のチャット」の messages に書き込み、別のチャットの
+  // 続きとして保存されてしまう。
+  // そこで、チャットを入れ替える (loadChat / newChat) たびに世代を進め、古い世代の
+  // 描画で作られた setMessages は state に反映しないようにする。生成処理は開始時の
+  // 描画の setMessages を握り続けるので、呼び出し側は何も意識しなくてよい。
+  //   chatGenRef       … 現在の世代
+  //   detachedMsgsRef  … 直前に離れたチャットの最終 messages (古い処理が「今の内容」を
+  //                       読みに来た時に返す。空配列を返すと prev[idx] 参照で落ちるため)
+  const chatGenRef = useRef(0);
+  const detachedMsgsRef = useRef([]);
+  const renderChatGen = chatGenRef.current;
+  const isCurrentChatGen = () => chatGenRef.current === renderChatGen;
+  const setMessages = (updater) => {
+    if (isCurrentChatGen()) { setMessagesRaw(updater); return; }
+    // 離れたチャットからの書き込み。読み取り目的の呼び出し
+    // (peekMessages) が待ち続けないよう、関数だけは評価して結果を捨てる
+    if (typeof updater === 'function') {
+      try { updater(detachedMsgsRef.current); } catch {}
+    }
+  };
+  // 描画待ちの更新も反映した「最新の messages」を読む。
+  // (state の messages は、この関数を呼んだ描画時点の値で止まっているため)
+  const peekMessages = () => new Promise(resolve => {
+    setMessages(prev => { resolve(prev); return prev; });
+  });
+  const peekLastMessage = async () => {
+    const cur = await peekMessages();
+    return cur[cur.length - 1];
+  };
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState('');
@@ -2824,7 +2895,7 @@ function App() {
   }
   const [chatId, setChatId] = useState(() => {
     const urlId = getChatIdFromUrl();
-    return urlId || (Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+    return urlId || newChatId();
   });
   const [chatList, setChatList] = useState([]);
   const [fileList, setFileList] = useState([]);
@@ -2841,15 +2912,26 @@ function App() {
   const [showRoleEditor, setShowRoleEditor] = useState(false);  // 役割エディタの表示状態
   const [chatLoading, setChatLoading] = useState(false);
   const saveTimerRef = useRef(null);
+  // チャットの保存・切替で使う ref (詳細は saveChatSnapshot / loadChat のコメント)
+  const latestChatRef = useRef(null);                  // 画面の今の状態 (保存用スナップショット)
+  const saveQueueRef = useRef(Promise.resolve(true));  // 保存の直列キュー
+  const chatLoadSeqRef = useRef(0);                    // チャット切替の通し番号 (後勝ち)
+  const chatIdRef = useRef(chatId);                    // chatId の同期ミラー
+  chatIdRef.current = chatId;
   // チャット内でユーザー操作（メッセージ送信・ドキュメント追加等）があったかを追跡
   // 単に履歴を「開いた」だけでは true にならない。これにより updatedAt が無駄に更新されて
   // 順序が変わってしまうのを防ぐ
   const messagesDirtyRef = useRef(false);
+  // 未保存の変更あり、の印を立てる。離れたチャットの処理 (世代が古い) からは立てない
+  // (立てると、開いただけの切替先チャットが保存し直されて並び順が変わる)
+  const markChatDirty = () => { if (isCurrentChatGen()) messagesDirtyRef.current = true; };
   // isLoading の同期ミラー。beforeunload はイベントハンドラの中で「今生成中か」を
   // 即座に判定する必要があり、state のクロージャでは1テンポ古い値を見てしまう。
   // stopGeneration が同期で false にするので、こちらの確認ダイアログでOKした直後に
   // ブラウザ標準のダイアログが二重で出ることもない
   const isLoadingRef = useRef(false);
+  isLoadingRef.current = isLoading;
+  const sendPreparingRef = useRef(false);   // sendMessage が送信前の確認 (モデルのロード待ち) 中か
 
   const messagesEndRef = useRef(null);
   const inputRef = useRef(null);
@@ -3165,8 +3247,13 @@ function App() {
         embeddings.push(emb);
         setEmbeddingJobs(prev => prev.map(j => j.id === jobId ? { ...j, current: i + 1 } : j));
       }
+      // Embedding の計算中に別のチャットへ移っていたら、移動先には追加しない
+      if (!isCurrentChatGen()) {
+        setError(`チャットを切り替えたため、ドキュメント「${name}」の追加を中止しました。`);
+        return;
+      }
       setDocuments(prev => [...prev, { name, text, chunks, embeddings }]);
-      messagesDirtyRef.current = true;
+      markChatDirty();
     } catch (e) {
       setError(`ドキュメント「${name}」のEmbedding生成に失敗: ${e.message}`);
     } finally {
@@ -3206,6 +3293,9 @@ function App() {
 
   // ─── 生成停止 ───
   function stopGeneration() {
+    // コンテキスト圧縮の中断では、最後の応答は完成済みなので触らない
+    const wasGenerating = (!!abortRef.current || isLoadingRef.current)
+      && abortRef.current?.settleOnStop !== false;
     if (abortRef.current) {
       abortRef.current.abort();
       abortRef.current = null;
@@ -3214,21 +3304,39 @@ function App() {
     // GPU使用率は生成中だったスロット分は次のサンプリング後に解放される。
     isLoadingRef.current = false;   // beforeunload 用に同期で落とす
     setIsLoading(false);
+    // 「ツール判断中...」等の進行表示をここで確定させる。各処理の AbortError 側でも
+    // 消しているが、中断できない待ち (ツール実行中など) の間は届かないため、
+    // チャット切替時の保存に進行表示が残ってしまう
+    if (wasGenerating) setMessages(settleInterruptedMessages);
+  }
+
+  // ─── 生成処理の後始末 (各処理の finally から呼ぶ) ───
+  // 自分が始めた生成 (controller) がまだ現役の時だけ「生成中」を解除する。
+  // 停止 → すぐ次を送信、チャット切替 → 切替先で送信、のように後続の生成が既に
+  // 始まっている時は、遅れて終わった古い処理が後続の isLoading / abortRef を
+  // 消さないようにする (停止ボタンが消え、生成中に二重送信できてしまう)。
+  // 戻り値: 解除したら true
+  function finishGeneration(controller) {
+    if (abortRef.current && abortRef.current !== controller) return false;
+    abortRef.current = null;
+    setIsLoading(false);
+    return true;
   }
 
   // ─── 生成中の離脱ガード ───
-  // 思考・回答の途中でチャットを切り替えると、進行中のストリームが
-  // 「切り替えた後のチャット」に書き込まれる (setMessages(prev => ...) の prev が
-  // 読み込み直後のメッセージ配列になるため)。生成中は自動保存を止めているので、
-  // 生成が終わった瞬間に、別のチャットの続きとして丸ごと保存されてしまう。
+  // 生成はこの画面 (ブラウザ) が進めているので、チャットを離れると続けられない。
   // 移動の前に必ず確認し、続行するなら先に生成を中断してから移動する。
+  // 質問と途中までの応答は、移動する側 (loadChat / newChat / pagehide) が保存する。
+  // (以前は生成中の自動保存を止めたまま読み込み直していたため、最後のやり取りが
+  //  丸ごと消えていた)
   //
   // 呼び出し側は「移動する = true」「やめる = false」で分岐する。
   function confirmLeaveWhileGenerating(action) {
     if (!isLoading && !isLoadingRef.current) return true;
     const ok = window.confirm(
       `⏳ まだ生成中です。\n`
-      + `${action}すると生成は中断され、途中まで書かれた応答は保存されません。`
+      + `${action}すると生成は中断されます（質問と途中までの応答は保存され、`
+      + `後から「続きを生成」で再開できます）。\n`
       + `${action}しますか？（キャンセルすると、そのまま生成を続けます）`);
     if (!ok) return false;
     stopGeneration();
@@ -3281,19 +3389,19 @@ function App() {
 
     const pendingImages = [...chatImages];
     const pendingTextFiles = [...chatTextFiles];
-    setMessages(prev => [...prev,
-      {
-        role: 'user', content: text,
-        images: pendingImages.length
-          ? pendingImages.map(img => ({ name: img.name, base64: img.base64, preview: img.preview }))
-          : undefined,
-        textFiles: pendingTextFiles.length
-          ? pendingTextFiles.map(f => ({ name: f.name, text: f.text }))
-          : undefined,
-      },
-      { role: 'assistant', content: '', orchestra: orch },
-    ]);
-    messagesDirtyRef.current = true;
+    const userMsg = {
+      role: 'user', content: text,
+      images: pendingImages.length
+        ? pendingImages.map(img => ({ name: img.name, base64: img.base64, preview: img.preview }))
+        : undefined,
+      textFiles: pendingTextFiles.length
+        ? pendingTextFiles.map(f => ({ name: f.name, text: f.text }))
+        : undefined,
+    };
+    setMessages(prev => [...prev, userMsg, { role: 'assistant', content: '', orchestra: orch }]);
+    markChatDirty();
+    // 質問は実行を待たずに保存しておく (理由は sendMessage の同じ箇所を参照)
+    saveChatSnapshot({ ...latestChatRef.current, messages: [...latestChatRef.current.messages, userMsg] });
     setInput('');
     setChatImages([]);
     setChatTextFiles([]);
@@ -3462,8 +3570,7 @@ function App() {
       if (flushTimer) clearTimeout(flushTimer);
       if (orch.status === 'running') orch.status = 'done';
       flush();
-      setIsLoading(false);
-      abortRef.current = null;
+      finishGeneration(controller);
     }
   }
 
@@ -3522,6 +3629,10 @@ function App() {
     }
 
     // 送信直前に /models で最新状態を確認（アイドルアンロード後の競合回避）
+    // この確認 (モデルのロード待ちを含み最大2分) の間は isLoading がまだ立っていない
+    // ので、Enter の連打で同じ質問が二重に送られないよう別の印で塞ぐ
+    if (sendPreparingRef.current) return;
+    sendPreparingRef.current = true;
     try {
       const mres = await fetch('/models');
       if (mres.ok) {
@@ -3596,7 +3707,12 @@ function App() {
       }
     } catch (e) {
       console.warn('モデル状態確認エラー:', e);
+    } finally {
+      sendPreparingRef.current = false;
     }
+    // ロード待ちの間に別のチャットへ移っていたら送らない
+    // (入力欄の内容はそのまま残るので、移動先で送り直せる)
+    if (!isCurrentChatGen()) return;
 
     // 録音中なら停止（送信テキストが確定したので）
     if (isRecording) stopRecording();
@@ -3614,7 +3730,10 @@ function App() {
       textFiles: hasTextFiles ? pendingTextFiles.map(f => ({ name: f.name, text: f.text })) : undefined,
     };
     setMessages(prev => [...prev, userMsg]);
-    messagesDirtyRef.current = true;  // ユーザー送信があったので並び替え対象
+    markChatDirty();  // ユーザー送信があったので並び替え対象
+    // 質問は生成を待たずに保存しておく。生成は数分かかることがあり、自動保存は
+    // 生成が終わるまで走らないので、その間にタブが落ちると質問ごと消える
+    saveChatSnapshot({ ...latestChatRef.current, messages: [...latestChatRef.current.messages, userMsg] });
     setInput('');
     setChatImages([]);
     setChatTextFiles([]);
@@ -3771,7 +3890,7 @@ function App() {
                 if (cut < 0) return prev;
                 return [...prev.slice(0, cut), marker, ...prev.slice(cut)];
               });
-              messagesDirtyRef.current = true;
+              markChatDirty();
               console.log(`[コンパクション] 完了: ${target.length}件 → 要約${newSummary.length}文字`);
             }
           } catch (e) {
@@ -6679,7 +6798,7 @@ function App() {
         // (思考のみ/空応答の引き直し) は外部モデルには不要なのでここで抜ける。
         // 設定不足や確認ダイアログのキャンセル時は従来どおりローカルで回答する
         if (cloudLlmEnabled && cloudLlmStatus?.enabled && confirmCloudSend()) {
-          const cloudIdx = await new Promise(resolve => { setMessages(prev => { resolve(prev.length - 1); return prev; }); });
+          const cloudIdx = (await peekMessages()).length - 1;
           // ragPolicy が send 以外なら、ツール案内や添付ドキュメント名を含む system は外部に出さず
           // 最小限のものに差し替える (資料の検索結果は runCloudAnswer 側で伏せる)
           const cloudMessages = (cloudLlmStatus.ragPolicy || 'redact') === 'send'
@@ -6719,9 +6838,7 @@ function App() {
         // 思考型モデルが思考だけで max_tokens を使い切り回答に到達しなかった場合、
         // 思考を無効化して回答だけを1回引き直す (詳細は retryFinalWithoutThinking)
         {
-          const lastMsg = await new Promise(resolve => {
-            setMessages(prev => { resolve(prev[prev.length - 1]); return prev; });
-          });
+          const lastMsg = await peekLastMessage();
           if (lastMsg?.thinkingOnly && (lastMsg.rescueFailed || lastMsg.lengthCapped)
               && !lastMsg.ctxExhausted && !lastMsg.loopDetected) {
             await retryFinalWithoutThinking({
@@ -6749,9 +6866,7 @@ function App() {
         // → 「分からない場合は理由を説明してほしい」と明示プロンプト追加して再生成
         // (LLMが回答を作れなかった = データ不足/モデル限界/質問の曖昧さ等 を率直に伝えてもらう)
         {
-          const lastMsg = await new Promise(resolve => {
-            setMessages(prev => { resolve(prev[prev.length - 1]); return prev; });
-          });
+          const lastMsg = await peekLastMessage();
           const lastContent = (lastMsg?.content || '').trim();
           const hasToolResultInHistory = apiMessages.some(m => m.role === 'tool');
           // 本文が「検索クエリだけ」になっていないか。
@@ -6856,9 +6971,7 @@ function App() {
               await streamResponse(retryRes, contextInfo, searchQueries, { audios: generatedAudios, images: generatedImages, models: generatedModels }, retryMessages);
 
               // それでも空なら、固定メッセージにフォールバック
-              const afterMsg = await new Promise(resolve => {
-                setMessages(prev => { resolve(prev[prev.length - 1]); return prev; });
-              });
+              const afterMsg = await peekLastMessage();
               const afterContent = (afterMsg?.content || '').trim();
               if (afterContent.length < 5) {
                 console.log('[空応答救済] 再生成後も空 → 固定メッセージで通知');
@@ -6888,9 +7001,7 @@ function App() {
         const MAX_RECOVERY_TURNS = 2;
         for (let recoveryTurn = 0; recoveryTurn < MAX_RECOVERY_TURNS; recoveryTurn++) {
           // 最終応答に <|tool_call|> が残っているか確認
-          const lastMsg = await new Promise(resolve => {
-            setMessages(prev => { resolve(prev[prev.length - 1]); return prev; });
-          });
+          const lastMsg = await peekLastMessage();
           if (!lastMsg || lastMsg.role !== 'assistant') break;
           const lastContent = lastMsg.content || '';
           // Gemma4の非対称トークン対応: <|tool_call> や <tool_call|> など、|の数がまちまちでもマッチ
@@ -7017,7 +7128,7 @@ function App() {
         if (cloudLlmEnabled && cloudLlmStatus?.enabled && confirmCloudSend()) {
           const cloudCtx = contexts.length > 0 ? contexts : null;
           setMessages(prev => [...prev, { role: 'assistant', content: '', thinking: '', contexts: cloudCtx }]);
-          const cloudIdx = await new Promise(resolve => { setMessages(prev => { resolve(prev.length - 1); return prev; }); });
+          const cloudIdx = (await peekMessages()).length - 1;
           // 従来モードは資料を system に直接注入している。send 以外では資料を外し、
           // 「参考資料」マーカー付きの別メッセージにして (abstract の材料にしつつ) 伏せる
           let cloudMessages = sentMessages;
@@ -7062,9 +7173,7 @@ function App() {
 
         // 思考のみで終わった場合の引き直し (ツール経路と同じ救済)
         {
-          const lastMsg = await new Promise(resolve => {
-            setMessages(prev => { resolve(prev[prev.length - 1]); return prev; });
-          });
+          const lastMsg = await peekLastMessage();
           if (lastMsg?.thinkingOnly && (lastMsg.rescueFailed || lastMsg.lengthCapped)
               && !lastMsg.ctxExhausted && !lastMsg.loopDetected) {
             await retryFinalWithoutThinking({
@@ -7130,8 +7239,7 @@ function App() {
         try { await maybeEscalateAfterError(controller); } catch {}
       }
     } finally {
-      abortRef.current = null;
-      setIsLoading(false);
+      finishGeneration(controller);
     }
   }
 
@@ -7227,9 +7335,7 @@ function App() {
     if (isLoading) return;
     const cc = appConfig.contextCompaction || {};
     const keepRecent = Math.max(2, cc.keepRecent ?? 4);
-    const cur = await new Promise(resolve => {
-      setMessages(prev => { resolve(prev); return prev; });
-    });
+    const cur = await peekMessages();
     // 直近の圧縮マーカー以降が今回の圧縮対象
     let markerIdx = -1;
     for (let i = cur.length - 1; i >= 0; i--) {
@@ -7248,6 +7354,7 @@ function App() {
     setIsLoading(true);
     setLoadingMessage('会話を要約してコンテキストを圧縮中...');
     const ctrl = new AbortController();
+    ctrl.settleOnStop = false;   // 応答の生成ではないので、停止しても「中断された応答」にしない
     abortRef.current = ctrl;
     try {
       const newSummary = await requestConversationSummary(target, prevSummary, ctrl.signal);
@@ -7259,14 +7366,12 @@ function App() {
         const cleared = prev.map(m => (m.ctxExhausted ? { ...m, ctxExhausted: false } : m));
         return [...cleared.slice(0, cut), { role: 'compaction', content: newSummary }, ...cleared.slice(cut)];
       });
-      messagesDirtyRef.current = true;
+      markChatDirty();
       console.log(`[手動圧縮] 完了: ${target.length}件 → 要約${newSummary.length}文字`);
     } catch (e) {
       if (e.name !== 'AbortError') setError(`コンテキスト圧縮に失敗しました: ${e.message}`);
     } finally {
-      abortRef.current = null;
-      setIsLoading(false);
-      setLoadingMessage('');
+      if (finishGeneration(ctrl)) setLoadingMessage('');
     }
   }
 
@@ -9389,7 +9494,7 @@ function App() {
       };
       return copy;
     });
-    messagesDirtyRef.current = true;
+    markChatDirty();
     loadCloudLlmStatus();   // 利用回数の表示を更新
     return out;
   }
@@ -9401,7 +9506,7 @@ function App() {
     const own = !opts.controller;
     if (own && isLoading) return;
     if (!confirmCloudSend()) return false;
-    const snapshot = await new Promise(resolve => { setMessages(prev => { resolve(prev); return prev; }); });
+    const snapshot = await peekMessages();
     const target = snapshot[idx];
     if (!target || target.role !== 'assistant') return false;
     const controller = opts.controller || new AbortController();
@@ -9447,10 +9552,7 @@ function App() {
       }
       return false;
     } finally {
-      if (own) {
-        abortRef.current = null;
-        setIsLoading(false);
-      }
+      if (own) finishGeneration(controller);
     }
   }
 
@@ -9460,7 +9562,7 @@ function App() {
     const st = cloudLlmStatus;
     if (!st?.enabled || !st.configured || !st.autoEscalate) return;
     if (cloudLlmEnabled) return;   // 既に外部LLMで回答している
-    const snapshot = await new Promise(resolve => { setMessages(prev => { resolve(prev); return prev; }); });
+    const snapshot = await peekMessages();
     const idx = snapshot.length - 1;
     const reason = detectLocalLimit(snapshot[idx]);
     if (!reason) return;
@@ -9474,7 +9576,7 @@ function App() {
     const st = cloudLlmStatus;
     if (!st?.enabled || !st.configured || !st.autoEscalate || st.autoTriggers?.error === false) return;
     if (cloudLlmEnabled) return;
-    const snapshot = await new Promise(resolve => { setMessages(prev => { resolve(prev); return prev; }); });
+    const snapshot = await peekMessages();
     let idx = snapshot.length - 1;
     if (idx < 0) return;
     if (snapshot[idx].cloudLlm) return;   // 外部LLM自体のエラー。二重に投げない
@@ -9491,6 +9593,9 @@ function App() {
     const target = messages[idx];
     if (!target || target.role !== 'assistant') return;
 
+    // 続きも保存対象にする。開き直したチャットで続きを生成した場合、ここで印を
+    // 立てないと、次に何か送信するまで続きが保存されない (リロードで消える)
+    markChatDirty();
     setIsLoading(true);
     const controller = new AbortController();
     abortRef.current = controller;
@@ -9642,56 +9747,149 @@ function App() {
           } catch {}
         }
       }
+      // 最後まで書けたので「中断された応答」の印を外す
+      // (途中で止めた場合は stopGeneration が付け直す)
+      setMessages(prev => {
+        if (!prev[idx]?.interrupted) return prev;
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], interrupted: false };
+        return copy;
+      });
     } catch (e) {
       if (e.name !== 'AbortError') setError(e.message);
     } finally {
-      abortRef.current = null;
-      setIsLoading(false);
+      finishGeneration(controller);
     }
   }
 
-  async function saveChat(id, msgs, title) {
-    if ((!msgs || msgs.length === 0) && documents.length === 0) return;
-    const autoTitle = title || msgs.find(m => m.role === 'user')?.content?.slice(0, 40) || '無題';
-    try {
-      await fetch(`/chats/${id}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: autoTitle,
-          messages: msgs,
-          role: chatRole || '',
-          documents: documents.map(d => ({ name: d.name, text: d.text, chunks: d.chunks, embeddings: d.embeddings })),
-          // チャット欄トグルの状態もチャットごとに保存する
-          // (「この会話は資料を読む会話」「この会話はDrive作業」のような使い分けを
-          //  チャットを切り替えても維持するため)
-          toggles: {
-            webSearch: webSearchEnabled,
-            persistentRag: persistentRagEnabled,          // 旧形式 (後方互換のため残す)
-            persistentRagCategory,                        // 新形式: 'off'/'all'/''/カテゴリ名
-            gdrive: gdriveEnabled,
-            git: gitEnabled,
-            cloudLlm: cloudLlmEnabled,
-          },
-        }),
-      });
-      loadChatList();
-    } catch {}
+  // ─── チャットの保存 ───
+  // 画面の今の状態を保存用のスナップショットにする。
+  // latestChatRef は描画のたびに更新するので、古い描画で登録されたハンドラ
+  // (popstate / pagehide) からも「今の状態」を保存できる
+  function snapshotChat() {
+    return {
+      id: chatId,
+      title: chatTitle,
+      messages,
+      role: chatRole || '',
+      documents,
+      // チャット欄トグルの状態もチャットごとに保存する
+      // (「この会話は資料を読む会話」「この会話はDrive作業」のような使い分けを
+      //  チャットを切り替えても維持するため)
+      toggles: {
+        webSearch: webSearchEnabled,
+        persistentRag: persistentRagEnabled,          // 旧形式 (後方互換のため残す)
+        persistentRagCategory,                        // 新形式: 'off'/'all'/''/カテゴリ名
+        gdrive: gdriveEnabled,
+        git: gitEnabled,
+        cloudLlm: cloudLlmEnabled,
+      },
+    };
+  }
+  latestChatRef.current = snapshotChat();
+
+  // スナップショットをサーバーへ保存する。戻り値: 保存できたら true。
+  // 保存は直列に流す (切替時の保存と自動保存が前後して、古い内容で上書きしないため)。
+  // unloading: ページを閉じる途中の保存。後続の処理が走る保証が無いので、キューを
+  //   通さず今すぐ送る。keepalive (ページが消えても送信を続ける) は本文 64KB までという
+  //   ブラウザの制限があるため、収まる時だけ付ける
+  function saveChatSnapshot(snap, { unloading = false } = {}) {
+    const msgs = snap.messages || [];
+    const docs = snap.documents || [];
+    if (msgs.length === 0 && docs.length === 0) return Promise.resolve(false);
+    const body = JSON.stringify({
+      title: snap.title || deriveChatTitle(msgs) || '無題',
+      messages: msgs,
+      role: snap.role || '',
+      documents: docs.map(d => ({ name: d.name, text: d.text, chunks: d.chunks, embeddings: d.embeddings })),
+      toggles: snap.toggles,
+    });
+    const post = (keepalive) => fetch(`/chats/${snap.id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      keepalive,
+    });
+    if (unloading) {
+      post(new Blob([body]).size < 60000).catch(() => {});
+      return Promise.resolve(true);
+    }
+    const run = async () => {
+      try {
+        const res = await post(false);
+        if (!res.ok) {
+          let msg = `HTTP ${res.status}`;
+          try { msg = (await res.json()).error || msg; } catch {}
+          throw new Error(msg);
+        }
+        loadChatList();
+        return true;
+      } catch (e) {
+        // 黙って失敗すると「保存されたはずの会話が無い」ことに後で気付く
+        console.warn(`[チャット保存] ${snap.id} の保存に失敗:`, e.message);
+        setError(`チャットを保存できませんでした: ${e.message}`);
+        return false;
+      }
+    };
+    const queued = saveQueueRef.current.then(run, run);
+    saveQueueRef.current = queued;
+    return queued;
   }
 
-  async function loadChat(id) {
+  // 今の画面の状態で保存する (messages / title だけ差し替え可)
+  function saveChat(id, msgs, title) {
+    return saveChatSnapshot({ ...latestChatRef.current, id, messages: msgs, title });
+  }
+
+  // ─── チャットを離れる直前の保存 ───
+  // 未保存の変更 (生成中に止めた質問と途中までの応答、デバウンス待ちの自動保存) を
+  // 保存に回し、離れる時点の最新 messages を返す。保存の完了は待たない。
+  // これが無いと、自動保存 (生成中は停止・完了後も1.5秒待ち) が走る前に画面が
+  // 切替先のチャットで上書きされ、最後のやり取りが消える
+  async function flushCurrentChat() {
+    if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+    // 描画待ちの更新 (ストリームの最後の数文字・停止時の後始末) も含めて読む。
+    // 古い描画のハンドラから呼ばれても読めるよう、世代ガードを通さず直接読む
+    const latest = await new Promise(resolve => {
+      setMessagesRaw(prev => { resolve(prev); return prev; });
+    });
+    if (messagesDirtyRef.current) {
+      messagesDirtyRef.current = false;
+      saveChatSnapshot({ ...latestChatRef.current, messages: latest });
+    }
+    return latest;
+  }
+
+  // 表示中のチャットを切り離す。以降、このチャットで動いていた処理からの
+  // setMessages は画面にも保存にも反映されない (世代ガード)
+  function detachCurrentChat(latestMessages) {
+    detachedMsgsRef.current = latestMessages || [];
+    chatGenRef.current += 1;
+    messagesDirtyRef.current = false;
     if (window.speechSynthesis) window.speechSynthesis.cancel();
     setSpeakingIndex(-1);
+    setShowRoleEditor(false);
+  }
+
+  // opts.saveCurrent: 離れる前に今のチャットを保存するか (削除したチャットから離れる時は false)
+  async function loadChat(id, { saveCurrent = true } = {}) {
+    // 読み込み中に別のチャットが選ばれたら、古い方の結果は捨てる
+    // (応答が前後すると、選んだのと違うチャットが開く)
+    const seq = ++chatLoadSeqRef.current;
     setChatLoading(true);
     try {
-      const res = await fetch(`/chats/${id}`);
+      const [res, latest] = await Promise.all([
+        fetch(`/chats/${id}`),
+        saveCurrent ? flushCurrentChat() : Promise.resolve([]),
+      ]);
       if (!res.ok) throw new Error(`Chat not found: ${id}`);
       const data = await res.json();
+      if (seq !== chatLoadSeqRef.current) return;
+      detachCurrentChat(latest);
       setChatId(id);
       setChatTitle(data.title || '');
       setChatRole(data.role || '');
-      setShowRoleEditor(false);
-      setMessages(data.messages || []);
+      setMessagesRaw(data.messages || []);
       setDocuments(data.documents || []);
       // チャット欄トグルの復元。保存されていない古いチャットは既定値に戻す
       // (残したままだと直前に開いていたチャットの状態を引き継いでしまう)
@@ -9706,21 +9904,22 @@ function App() {
       setGdriveEnabled(tg.gdrive !== undefined ? !!tg.gdrive : dflt.gdrive);
       setGitEnabled(tg.git !== undefined ? !!tg.git : dflt.git);
       setCloudLlmEnabled(!!tg.cloudLlm);   // 課金が絡むので保存が無ければ OFF
-      messagesDirtyRef.current = false;  // ロードしただけでは dirty にしない
     } finally {
-      setChatLoading(false);
+      if (seq === chatLoadSeqRef.current) setChatLoading(false);
     }
   }
 
-  function newChat() {
-    if (window.speechSynthesis) window.speechSynthesis.cancel();
-    setSpeakingIndex(-1);
-    setChatId(Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+  async function newChat({ saveCurrent = true } = {}) {
+    const seq = ++chatLoadSeqRef.current;   // 読み込み途中の loadChat があれば無効にする
+    const latest = saveCurrent ? await flushCurrentChat() : [];
+    if (seq !== chatLoadSeqRef.current) return;
+    detachCurrentChat(latest);
+    setChatLoading(false);
+    setChatId(newChatId());
     setChatTitle('');
     setChatRole('');
-    setShowRoleEditor(false);
     setCloudLlmEnabled(false);   // 外部LLM (課金) は新規チャットでは常に OFF から
-    setMessages([]);
+    setMessagesRaw([]);
     setDocuments([]);
     setChatTextFiles([]);  // 送信前のインライン添付も破棄
     // チャット欄トグルは「最後に使った状態」(settings.json) に戻す。
@@ -9731,17 +9930,27 @@ function App() {
     setWebSearchEnabled(dflt.webSearch);
     setGdriveEnabled(dflt.gdrive);
     setGitEnabled(dflt.git);
-    messagesDirtyRef.current = false;  // 新規チャット時もクリア
   }
 
   async function deleteChat(id) {
     // 生成中のチャットを消すと、進行中のストリームが行き場を失う
     if (id === chatId && !confirmLeaveWhileGenerating('このチャットを削除')) return;
     try {
-      await fetch(`/chats/${id}`, { method: 'DELETE' });
-      if (chatId === id) newChat();
+      if (id === chatId) {
+        // 消すチャットの保存待ち (デバウンス中の自動保存) を捨てる。
+        // 残すと、削除の直後に保存が走ってチャットが復活する
+        if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+        messagesDirtyRef.current = false;
+      }
+      // 送信済みの保存が削除の後に届かないよう、保存キューが空くのを待ってから消す
+      await saveQueueRef.current;
+      const res = await fetch(`/chats/${id}`, { method: 'DELETE' });
+      if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+      if (chatIdRef.current === id) await newChat({ saveCurrent: false });
       loadChatList();
-    } catch {}
+    } catch (e) {
+      setError(`チャットを削除できませんでした: ${e.message}`);
+    }
   }
 
   // 初回読み込み（コンフィグ確認 → 認証判定）
@@ -9896,29 +10105,33 @@ function App() {
   }, []);
 
   // ブラウザの戻る・進むボタン対応
+  // ハンドラは毎回の描画で差し替える (ref 経由)。登録時の描画の loadChat / newChat を
+  // 握ったままだと、古い画面状態 (添付ドキュメント・トグル) で保存してしまう
+  const onPopStateRef = useRef(null);
+  onPopStateRef.current = () => {
+    const urlId = getChatIdFromUrl();
+    // 戻る/進むは popstate が飛んできた時点で既にURLが変わっているので、
+    // 事前に止められない。中止を選んだ場合はURLを押し戻して元のチャットに留まる
+    if (isLoadingRef.current && !confirmLeaveWhileGenerating('チャットを移動')) {
+      window.history.pushState({ chatId }, '', `/chat/${chatId}`);
+      return;
+    }
+    if (urlId && urlId !== chatId) {
+      loadChat(urlId).catch(() => {
+        // ロード失敗（存在しないIDなど）→ ルートへリダイレクト
+        window.location.replace('/');
+      });
+    } else if (!urlId) {
+      // URLが / になったら新規チャット
+      newChat();
+    }
+  };
   useEffect(() => {
     if (!authenticated) return;
-    const onPopState = () => {
-      const urlId = getChatIdFromUrl();
-      // 戻る/進むは popstate が飛んできた時点で既にURLが変わっているので、
-      // 事前に止められない。中止を選んだ場合はURLを押し戻して元のチャットに留まる
-      if (isLoadingRef.current && !confirmLeaveWhileGenerating('チャットを移動')) {
-        window.history.pushState({ chatId }, '', `/chat/${chatId}`);
-        return;
-      }
-      if (urlId && urlId !== chatId) {
-        loadChat(urlId).catch(() => {
-          // ロード失敗（存在しないIDなど）→ ルートへリダイレクト
-          window.location.replace('/');
-        });
-      } else if (!urlId) {
-        // URLが / になったら新規チャット
-        newChat();
-      }
-    };
+    const onPopState = () => onPopStateRef.current();
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, [authenticated, chatId]);
+  }, [authenticated]);
 
   // グローバル設定の自動保存（変更時、設定読み込み完了後のみ）
   // チャットモデル・ワークフローに加えて、チャット欄トグル (🌐 Web検索 / 📚 登録資料カテゴリ /
@@ -10038,17 +10251,8 @@ function App() {
     if (chatTitle) return;  // 既にタイトルがあれば何もしない
     if (isLoading) return;  // 生成中は待つ
     if (messages.length === 0) return;
-    // 最初のユーザーメッセージを探す
-    const firstUser = messages.find(m => m.role === 'user');
-    if (!firstUser) return;
-    // 内容から30文字程度のタイトルを抽出
-    const raw = (firstUser.content || '').trim();
-    if (!raw || raw === '(画像を送信)') return;
-    // 先頭30文字、改行は空白に、複数空白は1つに
-    let title = raw.replace(/\s+/g, ' ').slice(0, 30);
-    // 文末が中途半端なら省略記号
-    if (raw.length > 30) title += '…';
-    setChatTitle(title);
+    const title = deriveChatTitle(messages);
+    if (title) setChatTitle(title);
   }, [messages, isLoading, chatTitle]);
 
   // メッセージ・ドキュメント・チャット欄トグル変更時に自動保存（1.5秒デバウンス）
@@ -10062,11 +10266,30 @@ function App() {
     if (!messagesDirtyRef.current) return;  // dirty でなければ保存しない
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
+      messagesDirtyRef.current = false;  // 保存に回したらクリア
       saveChat(chatId, messages, chatTitle);
-      messagesDirtyRef.current = false;  // 保存したらクリア
     }, 1500);
-    return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
-  }, [messages, documents, isLoading, webSearchEnabled, persistentRagCategory, gdriveEnabled, cloudLlmEnabled]);
+    return () => { if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; } };
+    // デバウンス中にチャットを切り替えた場合、このタイマーは取り消されるが、
+    // 切替側 (flushCurrentChat) が dirty を見て保存する
+  }, [messages, documents, isLoading, chatRole, webSearchEnabled, persistentRagCategory, gdriveEnabled, gitEnabled, cloudLlmEnabled]);
+
+  // ページを離れる時 (リロード・タブを閉じる・別ページへ移動) に未保存分を保存する。
+  // 生成中の離脱で質問と途中までの応答が消えるのを防ぐ (自動保存は生成中は走らない)
+  useEffect(() => {
+    const onPageHide = () => {
+      if (!messagesDirtyRef.current) return;
+      const snap = latestChatRef.current;
+      if (!snap) return;
+      messagesDirtyRef.current = false;
+      saveChatSnapshot(
+        isLoadingRef.current ? { ...snap, messages: settleInterruptedMessages(snap.messages) } : snap,
+        { unloading: true });
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
+  }, []);
 
   // ─── 起動失敗したモデルを手動で起動し直す (バナーの「再試行」) ───
   // /models/load はサーバー側の「失敗直後は自動で起動し直さない」制限を受けない
@@ -10277,7 +10500,11 @@ function App() {
                   className={`chat-history-item ${c.id === chatId ? 'active' : ''}`}
                   onClick={() => {
                     if (!confirmLeaveWhileGenerating('チャットを移動')) return;
-                    loadChat(c.id); if (window.innerWidth <= 768) setSidebarOpen(false);
+                    loadChat(c.id).catch(e => {
+                      setError(`チャットを開けませんでした: ${e.message}`);
+                      loadChatList();   // 他の端末で消されたチャットが一覧に残っていた等
+                    });
+                    if (window.innerWidth <= 768) setSidebarOpen(false);
                   }}
                 >
                   <div className="chat-history-item-info">
@@ -10401,7 +10628,7 @@ function App() {
                     <div className="doc-stats">{doc.chunks.length}チャンク · {(doc.text.length / 1000).toFixed(1)}K文字</div>
                   </div>
                 </div>
-                <button className="doc-remove" onClick={() => { setDocuments(prev => prev.filter((_, j) => j !== i)); messagesDirtyRef.current = true; }}>×</button>
+                <button className="doc-remove" onClick={() => { setDocuments(prev => prev.filter((_, j) => j !== i)); markChatDirty(); }}>×</button>
               </div>
             ))}
           </div>
@@ -10491,13 +10718,13 @@ function App() {
                 <textarea
                   className="role-editor-textarea"
                   value={chatRole}
-                  onChange={e => setChatRole(e.target.value)}
+                  onChange={e => { setChatRole(e.target.value); markChatDirty(); }}
                   placeholder="例: あなたは熟練のPythonエンジニアです。"
                   rows={8}
                   autoFocus
                 />
                 <div className="role-editor-actions">
-                  <button className="role-btn-cancel" onClick={() => { setChatRole(''); setShowRoleEditor(false); }}>クリア</button>
+                  <button className="role-btn-cancel" onClick={() => { setChatRole(''); markChatDirty(); setShowRoleEditor(false); }}>クリア</button>
                   <button className="role-btn-save" onClick={() => setShowRoleEditor(false)}>確定</button>
                 </div>
                 <div className="role-editor-hint">
@@ -10589,12 +10816,12 @@ function App() {
                     <textarea
                       className="role-editor-textarea"
                       value={chatRole}
-                      onChange={e => setChatRole(e.target.value)}
+                      onChange={e => { setChatRole(e.target.value); markChatDirty(); }}
                       placeholder="例:&#10;・あなたは熟練のPythonエンジニアです。コードレビューで具体的な改善案を提示してください。&#10;・あなたは小学生向けに優しく説明する先生です。専門用語は避けて例え話を使ってください。&#10;・回答は必ず3行以内、関西弁で。"
                       rows={6}
                     />
                     <div className="role-editor-actions">
-                      <button className="role-btn-cancel" onClick={() => { setChatRole(''); setShowRoleEditor(false); }}>クリア</button>
+                      <button className="role-btn-cancel" onClick={() => { setChatRole(''); markChatDirty(); setShowRoleEditor(false); }}>クリア</button>
                       <button className="role-btn-save" onClick={() => setShowRoleEditor(false)}>確定</button>
                     </div>
                     <div className="role-editor-hint">
@@ -10876,7 +11103,7 @@ function App() {
                       </div>
                     </div>
                   )}
-                  {msg.role === 'assistant' && !(isLoading && i === messages.length - 1) && (msg.content || msg.thinking || msg.loopDetected || msg.lengthCapped) && (
+                  {msg.role === 'assistant' && !(isLoading && i === messages.length - 1) && (msg.content || msg.thinking || msg.loopDetected || msg.lengthCapped || msg.interrupted) && (
                     <div className="msg-actions">
                       {msg.content && (
                         <>
@@ -10901,8 +11128,10 @@ function App() {
                           max_tokens で切れた時 (lengthCapped) は thinking が無くても出す。
                           ループ検出時 (loopDetected) も同様: 本文側でループした場合は
                           content があり thinking が空なので、この条件に入れないと
-                          「ボタンで回答を要求できます」の案内だけ出てボタンが無い状態になる */}
-                      {i === messages.length - 1 && !msg.ctxExhausted && (!msg.content || msg.thinking || msg.lengthCapped || msg.loopDetected) && (
+                          「ボタンで回答を要求できます」の案内だけ出てボタンが無い状態になる。
+                          停止・チャット切替で中断した応答 (interrupted) も、本文だけで
+                          thinking が無いことがあるので同じ理由で条件に入れる */}
+                      {i === messages.length - 1 && !msg.ctxExhausted && (!msg.content || msg.thinking || msg.lengthCapped || msg.loopDetected || msg.interrupted) && (
                         <button className="msg-action-btn continue-btn" onClick={() => continueGeneration(i)}>
                           {msg.loopDetected ? '⚠️ 思考ループを中断・回答を要求'
                             : msg.lengthCapped ? '✂️ 途中で終了 — 続きを生成'
@@ -11106,7 +11335,7 @@ function App() {
                   <button
                     className={`toolbar-btn web-search-toggle ${webSearchEnabled ? 'active' : ''}`}
                     title={webSearchEnabled ? 'Web検索: ON（クリックでOFF）' : 'Web検索: OFF（クリックでON）'}
-                    onClick={() => { setWebSearchEnabled(v => !v); messagesDirtyRef.current = true; }}
+                    onClick={() => { setWebSearchEnabled(v => !v); markChatDirty(); }}
                   >
                     🌐
                   </button>
@@ -11121,7 +11350,7 @@ function App() {
                     title={persistentRagEnabled
                       ? `登録資料の検索: ${persistentRagCategory === 'all' ? 'すべての資料' : (persistentRagCategory === '' ? '未分類' : `カテゴリ「${persistentRagCategory}」`)}（${persistentRagDocCount}件が対象）`
                       : `登録資料の検索: 使用しない（プルダウンで検索対象を選択 / 登録済み: ${persistentRagDocs.length}件）`}
-                    onChange={(e) => { setPersistentRagCategory(e.target.value); messagesDirtyRef.current = true; }}
+                    onChange={(e) => { setPersistentRagCategory(e.target.value); markChatDirty(); }}
                   >
                     <option value="off">📚 使用しない</option>
                     <option value="all">📚 すべての資料 ({persistentRagDocs.length})</option>
@@ -11162,7 +11391,7 @@ function App() {
                         return;
                       }
                       setGdriveEnabled(v => !v);
-                      messagesDirtyRef.current = true;
+                      markChatDirty();
                     }}
                   >
                     ☁️
@@ -11185,7 +11414,7 @@ function App() {
                         return;
                       }
                       setGitEnabled(v => !v);
-                      messagesDirtyRef.current = true;
+                      markChatDirty();
                     }}
                   >
                     🐙
@@ -11206,7 +11435,7 @@ function App() {
                     onClick={() => {
                       if (!cloudLlmStatus?.configured) { confirmCloudSend(); return; }
                       setCloudLlmEnabled(v => !v);
-                      messagesDirtyRef.current = true;
+                      markChatDirty();
                     }}
                   >
                     🌩️

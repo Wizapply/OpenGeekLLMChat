@@ -53,6 +53,13 @@
 | `system/agent/harness.js` | エージェントハーネス（権限モード・フック・System-1規則・リマインダー・コンパクション） | Node標準のみ |
 | `public/js/harness_client.js` | ハーネスのブラウザ側ゲート（通常チャット用。harness.js と同じ判定規則） | なし（素のJS） |
 | `system/agent/harness_test.js` | ハーネスのスモークテスト（`node system/agent/harness_test.js`、LLM不要。ブラウザ側ゲートも検証） | Node標準のみ |
+| `system/chat/chat_store.js` | チャット履歴 (`chats/<id>.json`) の保存・一覧・削除（一覧キャッシュ、アトミック書き込み、createdAt の引き継ぎ） | Node標準のみ |
+| `system/chat/chat_store_test.js` | チャット履歴ストアのスモークテスト（`node system/chat/chat_store_test.js`、一時ディレクトリで実行） | Node標準のみ |
+| `system/llm/http_json.js` | llama-server への非ストリーミング POST（`postJson`）。Node の `fetch` はヘッダ待ちが300秒固定で、5分を超える生成が必ず失敗するため `http.request` で実装。中断 (AbortSignal) と無通信タイムアウトに対応 | Node標準のみ |
+| `system/llm/http_json_test.js` | そのスモークテスト（`node system/llm/http_json_test.js`。`slow` を付けると310秒かかる応答も確認） | Node標準のみ |
+| `system/net/net_guard.js` | SSRF 対策。プライベートアドレス判定（`isPrivateAddress` / `isPrivateHostname`）、接続直前の解決先を検査する `guardedLookup`、リダイレクトを1段ずつ検査しながら辿る `httpGet` | Node標準のみ |
+| `system/net/net_guard_test.js` | そのスモークテスト（`node system/net/net_guard_test.js`、外部通信なし） | Node標準のみ |
+| `system/rag/html_rag_test.js` | HTML パーサのスモークテスト（`node system/rag/html_rag_test.js`。細工した入力で処理時間が膨らまないことも確認） | Node標準のみ |
 | `public/index.html` | React SPA単一ファイル | CDN経由（react, marked, highlight.js, katex, three.js） |
 | `config.json` | 全設定 | - |
 | `tools/hashpass.py` | パスワードハッシュ生成 | Python標準 |
@@ -96,6 +103,9 @@ Browser              Server
 - **HTTPS自動判定**: `HTTPS_ENABLED || X-Forwarded-Proto === 'https'`
 - **レートリミット**: 15分5回失敗で429
 - **全認証必須ルートに `requireAuth` ミドルウェア適用**
+- **API トークンの範囲**: `ml.apiTokens` のトークンは `Authorization: Bearer` で認証する。権限を絞ったトークン（`permissions` に `*` が無いもの）が通れるのは、`requirePermission('<権限>')` を付けたルートだけ。`requireAuth` は自分の後ろに権限チェック（`isPermissionCheck` の印が付いたミドルウェア）が並んでいるかを `req.route.stack` で確認し、無ければ 403 を返す。新しいルートを足す時に権限の付け忘れがあっても、絞ったトークンには開かない（安全側に倒れる）。`app.use()` で認証を掛ける箇所は `requireAuthWithPermission('<権限>')` を、ハンドラの中で権限を判定するルートは `permissionCheckedInHandler` を使う
+- **切断の伝播**: `/v1` のプロキシ・`/orchestra/run`・エージェント API は、クライアントが応答の途中で切れたら (`res` の `close` で `writableFinished` が false)、進行中の LLM 呼び出しの接続を切り、後続の処理（残りのノード・ツール実行）を始めない（プロキシは上流リクエストを破棄、オーケストレーションとエージェント API は AbortSignal を `runWorkflow` / `harness.run` に渡す）
+- **サーバーが URL を取りに行く処理（SSRF）**: `system/net/net_guard.js` を使う。ホスト名の文字列だけでなく、接続の直前に得た解決先アドレスを検査し（`guardedLookup` を `http.request` の `lookup` に渡す）、リダイレクトは1段ずつ同じ検査を通す
 
 ### `isValidSession(token)`
 ```javascript
@@ -3677,11 +3687,36 @@ body, .app-layout, .chat-area {
      戻る・進むは `popstate` が飛んだ時点でURLが変わっていて事前に止められないので、
      中止を選んだ時は `history.pushState` でURLを押し戻し、元のチャットに留める。
 
+     **中断だけでは足りなかった点 (後から直した2つ):**
+     - *最後のやり取りが消える*: 自動保存は「生成中は止める・完了後も1.5秒デバウンス」
+       なので、移動時に保存が1度も走らないまま `loadChat` が state を上書きしていた
+       (生成中に移動 → 質問ごと消える / 完了直後1.5秒以内に移動 → 回答が消える)。
+       対策は **離れる側が保存する**: `loadChat` / `newChat` は state を入れ替える前に
+       `flushCurrentChat()` で未保存分 (`messagesDirtyRef`) を保存に回す。リロード・タブを
+       閉じる時は `pagehide` で同じことをする (`keepalive` は本文64KBまでなので収まる時だけ)。
+       さらに質問は送信した時点で1度保存する (生成は数分かかることがあるため)。
+       保存は `saveQueueRef` で直列化し、古い内容が後から上書きしないようにしている。
+     - *止めきれなかった処理が切替先に書く*: `abort()` で止まるのは signal を渡した fetch だけ。
+       ツール実行の後始末など中断できない待ちの後の `setMessages(prev => ...)` は、やはり
+       切替先の配列に書き込む。対策は **チャットの世代ガード**: `loadChat` / `newChat` が
+       `chatGenRef` を進め、`setMessages` は「自分が作られた描画の世代」が現在と違えば
+       state に反映しない (生成処理は開始時の描画の `setMessages` を握り続けるので、
+       約100か所ある呼び出し側は何も変えなくてよい)。未保存フラグも `markChatDirty()` 経由で
+       同じ判定をする。`finishGeneration(controller)` は「自分の controller がまだ現役の時だけ」
+       `isLoading` を下ろすので、遅れて終わった古い処理が切替先の生成中表示を消すこともない。
+
+     中断した応答は `settleInterruptedMessages()` が進行表示 (`agentStatus`・実行中の
+     ワークフロー・外部LLM待ち) を消して `interrupted: true` を付ける。この印がある最後の
+     応答には「続きを生成」ボタンを出す (本文だけで thinking が無い応答でも再開できるように)。
+
 122. **`beforeunload` の判定は state ではなく ref で持つ**
      `useEffect([isLoading])` でハンドラを付け替える書き方だと、アプリ側の確認ダイアログで
      「移動する」を選んだ直後はまだ `setIsLoading(false)` が反映されておらず、
      ブラウザ標準のダイアログが二重に出る。`isLoadingRef` を持ち、`stopGeneration` が
      同期でこれを false にしてから移動させれば二重にならない。
+     `isLoadingRef.current = isLoading` を**描画のたびに**代入して同期させること
+     (以前は true にする箇所が無く常に false で、`beforeunload` と `popstate` の
+     ガードが実際には一度も働いていなかった)。
      なお `beforeunload` の文言は Chrome/Firefox とも独自メッセージを無視するので、
      日本語で理由を説明したい導線は `preventDefault` できるアプリ側 (onClick) で受ける。
 

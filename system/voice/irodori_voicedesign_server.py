@@ -46,6 +46,7 @@ import sys
 import shlex
 import uuid
 import tempfile
+import asyncio
 import subprocess
 
 from fastapi import FastAPI, Request, Response, HTTPException
@@ -113,14 +114,19 @@ async def speech(req: Request):
     cmd = [
         VD_PYTHON, VD_INFER,
         "--hf-checkpoint", VD_MODEL,
-        "--text", text,
-        "--caption", caption,
+        # --opt=value 形式で渡す。分けて渡すと、"-10度です" のように - で始まる本文が
+        # 別のオプションと解釈されて infer.py が引数エラーで終了する
+        f"--text={text}",
+        f"--caption={caption}",
         "--no-ref",
         "--output-wav", out_wav,
         *VD_EXTRA_ARGS,
     ]
     try:
-        proc = subprocess.run(
+        # 合成は数十秒〜数分かかる。async 関数の中で同期の subprocess.run を直接呼ぶと
+        # その間イベントループが止まり、/health を含む全リクエストが応答しなくなる
+        proc = await asyncio.to_thread(
+            subprocess.run,
             cmd, capture_output=True, text=True, timeout=VD_TIMEOUT,
             cwd=os.path.dirname(VD_INFER) or ".",
         )

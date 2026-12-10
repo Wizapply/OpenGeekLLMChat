@@ -31,6 +31,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const { postJson } = require('../llm/http_json');
 
 /**
  * 「Vision LLM のプロセスが落ちた」可能性がある失敗かどうか。
@@ -65,6 +66,20 @@ const ACTIVE_STATUSES = ['queued', 'running'];
 
 // 保持するジョブ履歴の上限
 const MAX_JOBS = 100;
+
+// ジョブ記録が上限を超えた時に落とす対象を選ぶ (list は新しい順)。
+// 古い「終わったジョブ」から落とし、未実行・実行中のジョブは落とさない。
+// 単純に先頭 MAX_JOBS 件で切ると、一番古い = 先に実行されるはずの待ちジョブが一覧から消え、
+// キャンセルも削除もできないまま元ファイルとキャッシュだけが残る
+const FINISHED_STATUSES = ['completed', 'failed', 'cancelled'];
+function trimJobs(list) {
+  if (list.length <= MAX_JOBS) return list;
+  const out = list.slice();
+  for (let i = out.length - 1; i >= 0 && out.length > MAX_JOBS; i--) {
+    if (FINISHED_STATUSES.includes(out[i].status)) out.splice(i, 1);
+  }
+  return out;
+}
 
 // ページ番号 → キャッシュファイル名 (p0001.md)
 function pageCacheName(pageNo) {
@@ -526,7 +541,7 @@ function createOcrManager({
   function saveJobs() {
     try {
       ensureDirs();
-      fs.writeFileSync(jobsFile(), JSON.stringify(jobs.slice(0, MAX_JOBS), null, 2), 'utf-8');
+      fs.writeFileSync(jobsFile(), JSON.stringify(trimJobs(jobs), null, 2), 'utf-8');
     } catch (e) {
       log('-', `[OCR] jobs.json 保存失敗: ${e.message}`);
     }
@@ -826,12 +841,9 @@ function createOcrManager({
     const timeoutMs = (parseInt(c.pageTimeoutSec) || 600) * 1000;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const resp = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
-      });
+      // fetch は使わない: ヘッダ待ち300秒の上限があり、pageTimeoutSec (既定600秒) を
+      // 設定していても5分を超えるページは必ず失敗していた (詳細は http_json.js)
+      const resp = await postJson(endpoint, payload, { signal: controller.signal });
       if (!resp.ok) {
         const t = await resp.text().catch(() => '');
         throw new Error(`Vision LLM エラー (${resp.status}): ${t.slice(0, 200)}`);
@@ -1261,7 +1273,7 @@ function createOcrManager({
       finishedAt: null,
     };
     loadJobs().unshift(job);
-    if (jobs.length > MAX_JOBS) jobs = jobs.slice(0, MAX_JOBS);
+    jobs = trimJobs(jobs);
     saveJobs();
     return job;
   }

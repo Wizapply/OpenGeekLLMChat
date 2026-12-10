@@ -377,6 +377,8 @@ function createHarness(options = {}) {
       try {
         return await chat(payload);
       } catch (e) {
+        // 中断で接続を切った時は、失敗として再試行 (待ってからもう一度呼ぶ) しない
+        if (signal?.aborted) throw new Error('ハーネス: 中断されました');
         lastErr = e;
         if (attempt < config.llmRetries) {
           const delay = (config.llmRetryDelayMs || 1000) * Math.pow(2, attempt);
@@ -416,7 +418,7 @@ function createHarness(options = {}) {
 
     // リピートガード: 同一ツール+同一引数の繰り返しを検知
     if (config.repeatGuard > 0) {
-      const key = fnName + ' ' + JSON.stringify(fnArgs);
+      const key = fnName + '\0' + JSON.stringify(fnArgs);
       const n = (repeatCounts.get(key) || 0) + 1;
       repeatCounts.set(key, n);
       if (n >= config.repeatGuard) {
@@ -692,6 +694,9 @@ function runCommandHook(command, payload, timeoutMs, log) {
       if (code !== 0) { log(`フックが異常終了 (exit ${code}): ${command}`); return finish(null); }
       try { finish(JSON.parse(stdout)); } catch { finish(null); }
     });
+    // stdin を読まずに終わるフック (exit 0 だけ等) では EPIPE が非同期の 'error' で届く。
+    // try/catch では捕まらず、リスナーが無いとプロセスごと落ちる
+    child.stdin.on('error', () => {});
     try { child.stdin.write(JSON.stringify(payload)); child.stdin.end(); } catch {}
   });
 }

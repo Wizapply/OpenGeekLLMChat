@@ -486,8 +486,8 @@ def ensure_embeddings(paths, spec, cache_dir, base_dir=None, log=None,
             try:
                 vectors[fp] = np.load(cpath).astype('float32')
                 continue
-            except (OSError, ValueError):
-                pass  # 壊れたキャッシュは作り直す
+            except (OSError, ValueError, EOFError):
+                pass  # 壊れたキャッシュは作り直す (0バイトの .npy は EOFError になる)
         misses.append((fp, full))
 
     n_hit, n_miss = len(vectors), len(misses)
@@ -523,10 +523,18 @@ def ensure_embeddings(paths, spec, cache_dir, base_dir=None, log=None,
                     # fp16 の値が入る」という微妙な不一致を防ぐ。
                     vec16 = vec.astype('float16')
                     vectors[fp] = vec16.astype('float32')
+                    # 一時ファイルに書いてから置き換える。直接書くと、途中で失敗 (ディスク満杯・
+                    # kill) した時に中途半端なファイルが正規の名前で残り、以後ずっと読めない
+                    tmp = os.path.join(cdir, f'{fp}.{os.getpid()}.tmp.npy')
                     try:
-                        np.save(os.path.join(cdir, fp + '.npy'), vec16)
+                        np.save(tmp, vec16)
+                        os.replace(tmp, os.path.join(cdir, fp + '.npy'))
                     except OSError as e:
                         log(f"  ⚠ キャッシュ書き込み失敗: {e}")
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
                 done += len(chunk)
                 if done % max(bs, (len(misses) // 10) or bs) < bs or done >= len(misses):
                     log(f"    エンコード {min(done, len(misses))}/{len(misses)}")

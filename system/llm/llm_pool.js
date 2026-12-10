@@ -295,7 +295,8 @@ function estimateModelVram(model) {
 
   // 実測値があれば推定を一切使わない（一度でもロードできたモデル）
   const measured = model.name ? getMeasured(model.name, ctx0) : null;
-  if (measured) {
+  // 重みが 0 の実測値 (過去に保存された不完全な記録) は使わず、推定にフォールバックする
+  if (measured && measured.weightsMB > 0) {
     const w = Math.round(measured.weightsMB || 0);
     const k = Math.round(measured.kvMB || 0);
     const o = Math.round(measured.overheadMB || 0);
@@ -868,7 +869,10 @@ function createLlmPool(deps) {
       // llama-server が報告した実際の確保サイズを取り込む。
       // 以降この (モデル, ctx) の見積りは推定ではなく実測値を使う。
       const measured = parseMeasurements(worker.logTail);
-      if (measured.kvMB > 0) {
+      // 重みの行が取れていない実測値は保存しない。logTail は末尾の数十行しか持たないので、
+      // 起動ログが長いと重みの行が流れて weightsMB=0 になる。それを実測として保存すると、
+      // 以後の見積もりが「KV + バッファだけ」になり、載らない構成を載ると誤判定して OOM になる
+      if (measured.kvMB > 0 && measured.weightsMB > 0) {
         saveMeasured(modelName, model.ctx || 4096, measured);
         log('-', `[LLMプール] ${modelName} の実測VRAM: 重み ${(measured.weightsMB / 1024 || 0).toFixed(1)}GB`
           + ` / KV ${(measured.kvMB / 1024).toFixed(2)}GB`

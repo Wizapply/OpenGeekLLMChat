@@ -47,11 +47,27 @@
 const fs = require('fs');
 const path = require('path');
 const { receiveMultipartToFile, uniqueName, humanBytes } = require('./ocr');
+const { postJson } = require('../llm/http_json');
+const { httpGet } = require('../net/net_guard');
 
 // ジョブ状態 (ocr.js と同じ遷移)
 //   pending → queued → running → completed / failed / cancelled
 const ACTIVE_STATUSES = ['queued', 'running'];
 const MAX_JOBS = 100;
+
+// ジョブ記録が上限を超えた時に落とす対象を選ぶ (list は新しい順)。
+// 古い「終わったジョブ」から落とし、未実行・実行中のジョブは落とさない。
+// 単純に先頭 MAX_JOBS 件で切ると、一番古い = 先に実行されるはずの待ちジョブが一覧から消え、
+// キャンセルも削除もできないまま元ファイルとキャッシュだけが残る
+const FINISHED_STATUSES = ['completed', 'failed', 'cancelled'];
+function trimJobs(list) {
+  if (list.length <= MAX_JOBS) return list;
+  const out = list.slice();
+  for (let i = out.length - 1; i >= 0 && out.length > MAX_JOBS; i--) {
+    if (FINISHED_STATUSES.includes(out[i].status)) out.splice(i, 1);
+  }
+  return out;
+}
 
 // 既定の User-Agent。素の undici UA は bot として弾くサイトが多いので、
 // Web検索機能 (server.js の fetchPageText) と同じブラウザUAを名乗る
@@ -122,17 +138,49 @@ function decodeEntities(s) {
   });
 }
 
-/** 引用符の中の > を無視してタグの終わりを探す。壊れた属性で全文を飲み込まないよう長さを制限 */
-function findTagEnd(html, from) {
-  const limit = Math.min(html.length, from + 65536);
-  let q = null;
-  for (let i = from; i < limit; i++) {
-    const c = html[i];
-    if (q) { if (c === q) q = null; }
-    else if (c === '"' || c === "'") q = c;
-    else if (c === '>') return i;
-  }
-  return -1;
+// 1つのタグとして読む最大長。壊れた属性 (閉じない引用符) で全文を飲み込まないための上限
+const MAX_TAG_LEN = 65536;
+// 要素の入れ子の上限。超えた分は入れ子にせず兄弟として並べる (ブラウザも 512 段で打ち切る)。
+// 上限が無いと <div> を数十万個並べただけで、後段の再帰処理がスタックを使い切る
+const MAX_DEPTH = 512;
+
+/**
+ * タグの終わり (>) を探す関数を作る。引用符の中の > は無視する。
+ *
+ * 見つからなかった時、呼び出し側は「< を地の文として扱い、次の文字から読み直す」ので、
+ * 失敗のたびに最大 MAX_TAG_LEN 文字を読み捨てることになる。'<a' や '<a">"' を並べただけの
+ * 入力では全ての < で失敗するため、処理時間が「文字数 × MAX_TAG_LEN」に膨らんでいた
+ * (20MB の入力で数時間。Node は1スレッドなので、その間サーバー全体が止まる)。
+ * 対策として次の2つで、読み捨てる総量を入力長に比例する範囲に抑える:
+ *   1. 次の > の位置を覚えておき、MAX_TAG_LEN 以内に > が1つも無ければ走査せず失敗にする
+ *   2. 失敗で読み捨てた文字数を数え、予算を使い切ったら引用符を考慮しない単純な検索に切り替える
+ *      (> さえあれば必ず成功して読み進むので、以降は読み捨てが発生しない)
+ */
+function createTagEndFinder(html) {
+  const n = html.length;
+  let nextGt = -2;          // from 以降で最初の > の位置 (-1: もう無い / -2: 未計算)
+  let nextGtFrom = 0;       // nextGt を計算した時の起点
+  let wasted = 0;           // 失敗した走査で読み捨てた文字数
+  const budget = Math.max(4 * 1024 * 1024, n * 2);
+
+  return function findTagEnd(from) {
+    if (nextGt === -2 || (nextGt !== -1 && nextGt < from) || from < nextGtFrom) {
+      nextGt = html.indexOf('>', from);
+      nextGtFrom = from;
+    }
+    if (nextGt === -1 || nextGt - from >= MAX_TAG_LEN) return -1;
+    if (wasted > budget) return nextGt;
+    const limit = Math.min(n, from + MAX_TAG_LEN);
+    let q = null;
+    for (let i = from; i < limit; i++) {
+      const c = html[i];
+      if (q) { if (c === q) q = null; }
+      else if (c === '"' || c === "'") q = c;
+      else if (c === '>') return i;
+    }
+    wasted += limit - from;
+    return -1;
+  };
 }
 
 /** タグ内文字列 ("div class=..." 等) から属性を取り出す */
@@ -164,6 +212,22 @@ function parseHtml(html) {
   let title = '';
   let i = 0;
   const n = html.length;
+
+  const findTagEnd = createTagEndFinder(html);
+  // 開いている要素をタグ名ごとに数えておく。対応する開きタグの無い閉じタグのたびに
+  // スタック全体を探すと、深い入れ子 + 大量の </x> で「深さ × 閉じタグ数」の時間が掛かる
+  const openCount = new Map();
+  const pushOpen = (node) => {
+    stack.push(node);
+    openCount.set(node.tag, (openCount.get(node.tag) || 0) + 1);
+  };
+  /** スタックを長さ k まで戻す */
+  const popTo = (k) => {
+    while (stack.length > k) {
+      const t = stack.pop().tag;
+      openCount.set(t, openCount.get(t) - 1);
+    }
+  };
 
   const top = () => stack[stack.length - 1];
   const pushText = (raw) => {
@@ -201,15 +265,17 @@ function parseHtml(html) {
       if (end < 0) break;
       const name = html.slice(lt + 2, end).trim().toLowerCase().split(/[\s/]/)[0];
       // 対応する開きタグをスタックから探して、あればそこまで閉じる (無ければ無視)
-      for (let k = stack.length - 1; k >= 1; k--) {
-        if (stack[k].tag === name) { stack.length = k; break; }
+      if (openCount.get(name) > 0) {
+        for (let k = stack.length - 1; k >= 1; k--) {
+          if (stack[k].tag === name) { popTo(k); break; }
+        }
       }
       i = end + 1;
       continue;
     }
 
     // 開きタグ
-    const gt = findTagEnd(html, lt + 1);
+    const gt = findTagEnd(lt + 1);
     if (gt < 0) { pushText('<'); i = lt + 1; continue; }   // 壊れたタグはテキスト扱い
     const body = html.slice(lt + 1, gt);
     const nameMatch = /^([a-zA-Z][^\s/>]*)/.exec(body);
@@ -222,7 +288,7 @@ function parseHtml(html) {
     // 暗黙の閉じタグ (<li> の次の <li> 等)
     while (stack.length > 1) {
       const closers = IMPLICIT_CLOSE[top().tag];
-      if (closers && closers.has(tag)) stack.pop();
+      if (closers && closers.has(tag)) popTo(stack.length - 1);
       else break;
     }
 
@@ -242,7 +308,7 @@ function parseHtml(html) {
 
     const node = { type: 'element', tag, attrs, children: [] };
     top().children.push(node);
-    if (!selfClosing && !VOID_TAGS.has(tag)) stack.push(node);
+    if (!selfClosing && !VOID_TAGS.has(tag) && stack.length < MAX_DEPTH) pushOpen(node);
   }
 
   return { root, title };
@@ -772,39 +838,6 @@ function sniffImageMime(buf) {
 // URL 取得
 // ════════════════════════════════════════════════════════════
 
-/** ループバック・プライベート帯のIPリテラルか (blockPrivateHosts 用の簡易判定) */
-function isPrivateHost(hostname) {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true;
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (v4) {
-    const [a, b] = [parseInt(v4[1], 10), parseInt(v4[2], 10)];
-    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254)
-      || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-  }
-  if (h === '::1' || h === '::') return true;
-  if (/^(fc|fd|fe8|fe9|fea|feb)/i.test(h) && h.includes(':')) return true;
-  return false;
-}
-
-/** レスポンスボディをサイズ上限を守りながら読む (Content-Length は信用しない) */
-async function readBodyCapped(resp, maxBytes, label) {
-  const chunks = [];
-  let bytes = 0;
-  const reader = resp.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    bytes += value.byteLength;
-    if (bytes > maxBytes) {
-      try { reader.cancel(); } catch {}
-      throw new Error(`${label}が大きすぎます (上限 ${Math.round(maxBytes / 1024 / 1024)} MB)`);
-    }
-    chunks.push(Buffer.from(value));
-  }
-  return Buffer.concat(chunks);
-}
-
 /** Content-Type ヘッダ → 無ければ <meta charset> → 無ければ UTF-8 でデコード */
 function decodeHtmlBuffer(buf, contentType) {
   let charset = (/charset\s*=\s*"?([\w.-]+)/i.exec(contentType || '') || [])[1] || '';
@@ -917,7 +950,7 @@ function createHtmlRagManager({
   function saveJobs() {
     try {
       ensureDirs();
-      fs.writeFileSync(jobsFile(), JSON.stringify(jobs.slice(0, MAX_JOBS), null, 2), 'utf-8');
+      fs.writeFileSync(jobsFile(), JSON.stringify(trimJobs(jobs), null, 2), 'utf-8');
     } catch (e) {
       log('-', `[HTML-RAG] jobs.json 保存失敗: ${e.message}`);
     }
@@ -998,14 +1031,13 @@ function createHtmlRagManager({
 
   // ─── URL 取得 ────────────────────────────────────────────
 
+  const blockPrivate = () => cfg().blockPrivateHosts === true;
+
   async function fetchHtml(rawUrl, ctl) {
     const c = cfg();
     let u;
     try { u = new URL(rawUrl); } catch { throw new Error(`URLが不正です: ${rawUrl}`); }
     if (!/^https?:$/.test(u.protocol)) throw new Error('http / https のURLのみ対応しています');
-    if (c.blockPrivateHosts === true && isPrivateHost(u.hostname)) {
-      throw new Error(`プライベートアドレスへの取得は禁止されています (${u.hostname})。許可する場合は htmlRag.blockPrivateHosts を false にしてください`);
-    }
 
     const maxBytes = (parseInt(c.maxFetchMB) || 20) * 1024 * 1024;
     const timeoutMs = (parseInt(c.fetchTimeoutSec) || 60) * 1000;
@@ -1013,9 +1045,14 @@ function createHtmlRagManager({
     if (ctl) ctl.abort = controller;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const resp = await fetch(u.href, {
-        redirect: 'follow',
+      // httpGet は blockPrivateHosts が true の時、解決先アドレスとリダイレクト先を1段ずつ検査する
+      // (以前はホスト名の文字列しか見ておらず、プライベートアドレスに解決される公開DNS名や
+      //  公開ホストからのリダイレクトで LAN 内を取得できた)
+      const resp = await httpGet(u.href, {
         signal: controller.signal,
+        maxBytes,
+        sizeLabel: 'ページ',
+        blockPrivate: blockPrivate(),
         headers: {
           // 既定UAは bot 扱いで弾くサイトが多いので、Web検索機能と同じブラウザUAを名乗る
           'User-Agent': c.userAgent || DEFAULT_UA,
@@ -1024,16 +1061,16 @@ function createHtmlRagManager({
         },
       });
       if (!resp.ok) throw new Error(`ページを取得できません (HTTP ${resp.status})`);
-      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      const contentType = String(resp.headers['content-type'] || '').toLowerCase();
       const isHtml = /text\/html|application\/xhtml\+xml|\bxml\b/.test(contentType) || contentType === '';
       const isText = /^text\/(plain|markdown)/.test(contentType);
       if (!isHtml && !isText) {
         throw new Error(`HTML/テキスト以外のコンテンツです (Content-Type: ${contentType.split(';')[0] || '不明'})。PDFはOCR画面を使ってください`);
       }
-      const buf = await readBodyCapped(resp, maxBytes, 'ページ');
+      const buf = resp.buffer;
       return {
         html: decodeHtmlBuffer(buf, contentType),
-        finalUrl: resp.url || u.href,
+        finalUrl: resp.finalUrl || u.href,
         bytes: buf.length,
         isHtml,
       };
@@ -1041,9 +1078,10 @@ function createHtmlRagManager({
       if (e.name === 'AbortError') {
         throw new Error(ctl && ctl.cancelled ? 'キャンセルされました' : `ページ取得がタイムアウトしました (${timeoutMs / 1000}秒)`);
       }
-      // undici は原因を cause に隠すので表に出す (ENOTFOUND 等)
-      const cause = e.cause && e.cause.message ? ` (${e.cause.message})` : '';
-      throw new Error(`ページ取得に失敗しました: ${e.message}${cause}`);
+      if (e.code === 'EPRIVATEADDR') {
+        throw new Error(`プライベートアドレスへの取得は禁止されています: ${e.message}。許可する場合は htmlRag.blockPrivateHosts を false にしてください`);
+      }
+      throw new Error(`ページ取得に失敗しました: ${e.message}`);
     } finally {
       clearTimeout(timer);
       if (ctl) ctl.abort = null;
@@ -1056,14 +1094,14 @@ function createHtmlRagManager({
     if (ctl) ctl.abort = controller;
     const timer = setTimeout(() => controller.abort(), 10000);
     try {
-      const resp = await fetch(`${origin}/robots.txt`, {
-        redirect: 'follow',
+      const resp = await httpGet(`${origin}/robots.txt`, {
         signal: controller.signal,
+        maxBytes: 2 * 1024 * 1024,
+        blockPrivate: blockPrivate(),
         headers: { 'User-Agent': cfg().userAgent || DEFAULT_UA },
       });
       if (!resp.ok) return [];
-      const text = await resp.text();
-      return parseRobots(text.slice(0, 512 * 1024));
+      return parseRobots(resp.buffer.toString('utf8').slice(0, 512 * 1024));
     } catch {
       return [];
     } finally {
@@ -1082,13 +1120,17 @@ function createHtmlRagManager({
     if (ctl) ctl.abort = controller;
     const timer = setTimeout(() => controller.abort(), 30000);
     try {
-      const resp = await fetch(url, {
-        redirect: 'follow',
+      // ページ内の <img src> は取得先を選べるので、ページ本体と同じ基準で検査する
+      // (以前は画像だけ無検査で、公開ページに LAN 内の画像URLを書けば取得させられた)
+      const resp = await httpGet(url, {
         signal: controller.signal,
+        maxBytes,
+        sizeLabel: '画像',
+        blockPrivate: blockPrivate(),
         headers: { 'User-Agent': c.userAgent || DEFAULT_UA, 'Accept': 'image/*' },
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const buf = await readBodyCapped(resp, maxBytes, '画像');
+      const buf = resp.buffer;
       // Content-Type は octet-stream や誤設定が多いので、先頭バイトで形式を確定する
       const mime = sniffImageMime(buf);
       if (!mime) throw new Error('Vision LLM が未対応の画像形式 (png/jpeg/gif/bmp のみ)');
@@ -1113,10 +1155,8 @@ function createHtmlRagManager({
     const timeoutMs = (parseInt(c.imageTimeoutSec) || 180) * 1000;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const resp = await fetch(vlmHandle.endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      // fetch は使わない (imageTimeoutSec を300秒より長くしても効かないため。詳細は http_json.js)
+      const resp = await postJson(vlmHandle.endpoint, {
           model: vlmHandle.model,
           messages: [{
             role: 'user',
@@ -1127,9 +1167,7 @@ function createHtmlRagManager({
           }],
           max_tokens: parseInt(c.imageMaxTokens) || 1024,
           temperature: 0.1,
-        }),
-        signal: controller.signal,
-      });
+        }, { signal: controller.signal });
       if (!resp.ok) {
         const t = await resp.text().catch(() => '');
         throw new Error(`Vision LLM エラー (${resp.status}): ${t.slice(0, 200)}`);
@@ -1565,7 +1603,7 @@ function createHtmlRagManager({
         finishedAt: null,
       };
       loadJobs().unshift(job);
-      if (jobs.length > MAX_JOBS) jobs = jobs.slice(0, MAX_JOBS);
+      jobs = trimJobs(jobs);
       saveJobs();
       log(ip, `[HTML-RAG] アップロード: ${filename} (${humanBytes(bytes)})`);
       return jobView(job);
@@ -1617,7 +1655,7 @@ function createHtmlRagManager({
       finishedAt: null,
     };
     loadJobs().unshift(job);
-    if (jobs.length > MAX_JOBS) jobs = jobs.slice(0, MAX_JOBS);
+    jobs = trimJobs(jobs);
     saveJobs();
     log(ip, `[HTML-RAG] URL登録: ${u.href}`);
     return jobView(job);

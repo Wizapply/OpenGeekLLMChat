@@ -35,6 +35,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { postJson } = require('../llm/http_json');
 
 const MAX_JOBS = 200;                          // jobs.json に残す上限
 const ACTIVE_STATUSES = ['pending', 'running'];
@@ -687,18 +688,15 @@ function createRagTuneManager({
       const messages = [];
       if (system) messages.push({ role: 'system', content: system });
       messages.push({ role: 'user', content: user });
-      const resp = await fetch(handle.endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: handle.model,
-          messages,
-          temperature,
-          max_tokens: maxTokens,
-          stream: false,
-        }),
-        signal: controller.signal,
-      });
+      // fetch は使わない: ヘッダ待ち300秒の上限があり、timeoutSec を300秒より長く
+      // 設定しても効かなかった (詳細は http_json.js)
+      const resp = await postJson(handle.endpoint, {
+        model: handle.model,
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+        stream: false,
+      }, { signal: controller.signal });
       if (!resp.ok) {
         const t = await resp.text().catch(() => '');
         const err = new Error(`生成LLMエラー (${resp.status}): ${t.slice(0, 200)}`);
@@ -988,7 +986,13 @@ function createRagTuneManager({
               if (ctl.cancelled) throw e;
               // 接続断は「検証できなかった」ではなく環境の問題。通過扱いにすると
               // 未検証のサンプルが採用として溜まっていくので、ジョブごと止める
-              if (e.kind === 'connection') { appendSample(job.jobId, rec); throw e; }
+              // (検証できていないレコードを「採用」のまま残さない。残すと学習データに混ざる)
+              if (e.kind === 'connection') {
+                rec.status = 'rejected';
+                rec.reason = '検証未完了 (LLM への接続が切れました)';
+                appendSample(job.jobId, rec);
+                throw e;
+              }
               log('-', `[RAG教師データ] 検証失敗 (通過扱い): ${e.message}`);
               rec.checks.verified = null;
             }

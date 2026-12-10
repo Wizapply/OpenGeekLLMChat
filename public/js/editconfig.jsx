@@ -1460,7 +1460,7 @@ function emptyValueOfType(type) {
 
 function pathToKey(path) {
   // キーに '/' や '.' が入りうるので、JSON文字列には現れない NUL を区切りに使う
-  return path.map(String).join(' ');
+  return path.map(String).join('\0');
 }
 
 function getAtPath(root, path) {

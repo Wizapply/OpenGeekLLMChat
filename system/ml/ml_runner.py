@@ -48,7 +48,7 @@ from pathlib import Path
 
 # 共通モジュール (学習・推論で同じ前処理ロジックを共有)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ml_common import classify_dtype, DATETIME_FEATURES
+from ml_common import classify_dtype, DATETIME_FEATURES, connect_duckdb_ro
 
 # 進捗を逐次標準出力に流す (Node.js が拾う)
 def log(msg):
@@ -101,7 +101,9 @@ def main():
         # サーバー側(Node.js)が学習開始時にCHECKPOINT + 接続クローズを行うので、
         # ここでは普通に read_only で開ける。Pythonが終了したらNodeが自動で再オープン。
         log("\n[2/6] データ取得...")
-        con = duckdb.connect(cfg['dbPath'], read_only=True)
+        # Node 側の close 完了との時間差で稀にロック競合になるので、リトライ付きで開く
+        # (RL / 世界モデルの学習と同じ扱い)
+        con = connect_duckdb_ro(cfg['dbPath'], log=log)
         cols_needed = cfg['features'] + [cfg['target']]
         if cfg['task'] == 'timeseries':
             cols_needed.append(cfg['timeCol'])

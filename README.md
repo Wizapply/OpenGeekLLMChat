@@ -347,7 +347,7 @@ curl -X POST 'http://localhost:3000/htmlrag/upload' \
   -F 'file=@page.html'
 ```
 
-**セキュリティ**: URL取得は http/https のみ。`htmlRag.blockPrivateHosts` を true にすると、ループバック・プライベートIPリテラルへの取得を拒否します（サーバーを外部公開していて、URL指定でイントラネットを覗かれたくない場合）。アップロードは拡張子とタグの存在を確認し、ファイル名はサニタイズして管理フォルダ `uploads/ragfiles` 直下に固定します。
+**セキュリティ**: URL取得は http/https のみ。`htmlRag.blockPrivateHosts` を true にすると、ループバック・プライベートアドレスへの取得を拒否します（サーバーを外部公開していて、URL指定でイントラネットを覗かれたくない場合）。IPアドレスの直指定だけでなく、プライベートアドレスに解決されるホスト名・リダイレクト先・ページ内の画像・`robots.txt` も同じ基準で検査します（接続の直前に解決先を確認するので、DNS の応答を途中で切り替える手口でも通りません）。アップロードは拡張子とタグの存在を確認し、ファイル名はサニタイズして管理フォルダ `uploads/ragfiles` 直下に固定します。
 
 ### 🎯 ドラッグ&ドロップ統合UI
 3つのドロップゾーンが状況に応じて自動で振り分け:
@@ -521,6 +521,8 @@ config.json から HTTPサーバーや llama-server の細かな設定を調整�
 ### ⏳ 生成中の離脱ガード
 思考・回答の途中でチャットを切り替えたりページを離れようとすると、確認ダイアログが出る。
 「移動する」を選ぶと、進行中の生成を中断してから移動する。
+**質問と途中までの応答は保存される**ので、後でそのチャットを開けば残っており、
+「🔄 続きを生成」で再開できる（生成そのものはブラウザが進めているため、離れた後に裏で続くことはない）。
 
 | 操作 | 出るダイアログ |
 |:--|:--|
@@ -532,6 +534,10 @@ config.json から HTTPサーバーや llama-server の細かな設定を調整�
 ガードが無いと、進行中のストリームが**切り替えた後のチャットに書き込まれる**。
 生成中は自動保存を止めているため、生成が終わった瞬間に別のチャットの続きとして
 まとめて保存されてしまい、後から見ると回答が紛れ込んだ状態になる。
+中断しきれなかった処理の書き込みも、切替先のチャットには反映されないようにしてある。
+
+チャットは次のタイミングで保存される: 質問を送信した時 / 応答の完了後 / チャットを切り替える時 /
+ページを離れる時。保存に失敗した場合は画面上部にエラーが出る。
 
 ### 📱 モバイルサイドバー閉じる機能
 スマホサイズ(≤768px)では、サイドバー右上に×ボタンが表示される。チャット履歴アイテムや「+ 新規」をタップすると自動でサイドバーが閉じてチャット画面が見やすくなる。PCサイズではサイドバー固定のまま。
@@ -842,7 +848,7 @@ open("chair.glb", "wb").write(requests.get(t["model_urls"]["glb"]).content)
 - **無視するもの**: `ai_model` / `topology`（常に三角形）/ `enable_pbr` / `texture_prompt` / `symmetry_mode` 等。`model_urls` は GLB（と `target_formats` で指定した形式）のみで、FBX / USDZ は出さない
 - **URL**: `model_urls` / `thumbnail_url` は認証なしで取得できる（Meshy と同じ。タスクIDは推測不能な UUID）。生成物は `public/uploads/model3d/<task_id>/`、タスク記録は `model3d_tasks.json`（再起動後も一覧・取得できる）
 - **タスクの見え方**: APIトークンごと・外部APIサーバーごとに分かれる。ブラウザのログインセッションからは全部見える
-- `image_url` に http(s) URL を渡すとサーバーが取りに行く。LAN 内アドレスは既定で拒否（`model3d.allowPrivateNetwork`）
+- `image_url` に http(s) URL を渡すとサーバーが取りに行く。LAN 内アドレスは既定で拒否（`model3d.allowPrivateNetwork`）。IPアドレスの直指定に加えて、LAN 内アドレスに解決されるホスト名とリダイレクト先も拒否する
 
 ### 🔊 音声合成（Irodori-TTS 連携）
 チャットで「『こんにちは』を30代男性の声で作って」と頼むと、LLMが自動的に `generate_speech` ツールを呼び出して音声(WAV)を生成する。日本語特化のローカル音声合成AI [Irodori-TTS](https://github.com/Aratako/Irodori-TTS) の OpenAI互換サーバー（`/v1/audio/speech`）を内部プロセスとして管理する（画像生成 sd-server と同じ方式）。
@@ -1572,12 +1578,21 @@ opengeek-llm-chat/
 │   │   ├── harness_test.js     # ハーネスのスモークテスト (node system/agent/harness_test.js、LLM不要)
 │   │   │                       #   ※ ブラウザ側ゲートは public/js/harness_client.js (通常チャット用)
 │   │   └── orchestrator.js     # マルチLLMオーケストレーション実行エンジン (ワークフローDAG実行)
+│   ├── chat/
+│   │   ├── chat_store.js       # チャット履歴 (chats/<id>.json) の保存・一覧・削除
+│   │   └── chat_store_test.js  # そのスモークテスト (node system/chat/chat_store_test.js)
 │   ├── llm/                    # LLM の実行
 │   │   ├── llm_pool.js         # マルチLLMワーカープール (複数llama-server同時起動・VRAM自動判定)
-│   │   └── cloud_llm.js        # 外部LLMフォールバック (各社API → OpenAI互換SSE、依存なし)
+│   │   ├── cloud_llm.js        # 外部LLMフォールバック (各社API → OpenAI互換SSE、依存なし)
+│   │   ├── http_json.js        # llama-server への非ストリーミング POST (fetch の300秒上限を受けない)
+│   │   └── http_json_test.js   # そのスモークテスト (node system/llm/http_json_test.js)
+│   ├── net/
+│   │   ├── net_guard.js        # SSRF 対策 (プライベートアドレス判定・接続直前の解決先検査・リダイレクトの段階検査)
+│   │   └── net_guard_test.js   # そのスモークテスト (node system/net/net_guard_test.js)
 │   ├── rag/                    # 永続RAGへの取り込み
 │   │   ├── ocr.js              # PDF OCR パイプライン (pdftoppm + Vision LLM + ジョブキュー、依存なし)
-│   │   └── html_rag.js         # HTML / RAG登録パイプライン (HtmlRAGクリーニング + Markdown変換、依存なし)
+│   │   ├── html_rag.js         # HTML / RAG登録パイプライン (HtmlRAGクリーニング + Markdown変換、依存なし)
+│   │   └── html_rag_test.js    # HTMLパーサのスモークテスト (node system/rag/html_rag_test.js)
 │   ├── gdrive/
 │   │   └── google_drive.js     # Google Drive 連携 (OAuth2/サービスアカウント + Drive API v3、依存なし)
 │   ├── tuning/                 # ファインチューニング
@@ -1943,7 +1958,7 @@ opengeek-llm-chat/
 | `htmlRag.maxUploadMB` / `maxFetchMB` | HTMLアップロード / URL取得のサイズ上限（既定 各20MB） |
 | `htmlRag.fetchTimeoutSec` | URL取得のタイムアウト（秒、既定60） |
 | `htmlRag.userAgent` | 取得時の User-Agent。空ならWeb検索機能と同じブラウザUA（botとして弾かれにくい） |
-| `htmlRag.blockPrivateHosts` | ループバック・プライベートIPリテラルへの取得を拒否（サーバー外部公開時のイントラネット保護。既定 false） |
+| `htmlRag.blockPrivateHosts` | ループバック・プライベートアドレスへの取得を拒否（サーバー外部公開時のイントラネット保護。既定 false）。ホスト名の解決先・リダイレクト先・ページ内画像も検査する |
 | `htmlRag.dropBoilerplate` | `nav` / `header` / `footer` / `aside`（サイトの枠）を捨てるか（既定 true） |
 | `htmlRag.preferMainContent` | `<main>` / `<article>` があればそこだけ取り込むか（既定 true） |
 | `htmlRag.registerFormat` | `"markdown"`（既定。構造をMarkdown記法へ変換して登録）か `"html"`（クリーン済みHTMLをタグごと登録する、HtmlRAG論文に忠実なモード） |
@@ -2010,7 +2025,7 @@ opengeek-llm-chat/
 | `ml.vjepa2Device` | 常駐エンコーダのデバイス (`cuda` / `cpu`)。省略時は自動 |
 | `ml.apiTokens[].name` | API トークンの名前 (識別用) |
 | `ml.apiTokens[].token` | トークン文字列 (推奨: ml.html の「📡 API」タブから生成) |
-| `ml.apiTokens[].permissions` | 権限配列。`"ml:read"` / `"ml:write"` / `"gdrive:read"` / `"gdrive:write"` / `"image:generate"` / `"model3d:generate"` / `"*"` |
+| `ml.apiTokens[].permissions` | 権限配列。`"ml:read"` / `"ml:write"` / `"gdrive:read"` / `"gdrive:write"` / `"git:read"` / `"git:write"` / `"image:generate"` / `"model3d:generate"` / `"*"`。権限を絞ったトークンで呼べるのは、その権限を要求する API だけ。設定の読み書き・チャット履歴・再起動・`/v1/chat/completions` など、個別の権限が決まっていない API は `"*"` のトークン（とブラウザのログインセッション）だけが使える |
 | `orchestration.enabled` | マルチLLMオーケストレーション ON/OFF（デフォルト `false`） |
 | `orchestration.poolMode` | `"auto"`（空きVRAMで自動判定） / `"resident"`（全同時常駐） / `"swap"`（1つずつ載せ替え） |
 | `orchestration.gpuPlacement` | ワーカーをどのGPUに載せるか。`"spread"`（既定、llama.cpp任せで全GPUに分散） / `"auto"`（丸ごと載るGPUが1枚あればそこに固定し、無ければ分散に戻す）。GPU2枚以上でのみ意味がある |
@@ -3963,7 +3978,7 @@ deactivate
 | `ml.apiTokens[]` | 外部 API トークン (Python等の外部スクリプトから利用) |
 | `ml.apiTokens[].name` | トークンの名前（識別用） |
 | `ml.apiTokens[].token` | トークン文字列（推奨: `ml.html` の「📡 API」タブから「🎲 新規トークン生成」で安全に生成） |
-| `ml.apiTokens[].permissions` | 権限。`ml:read` (読み取り) / `ml:write` (書き込み) / `image:generate` (`/v1/images/generations`) / `model3d:generate` (Meshy互換 `/openapi/...`) / `*` (全権限) |
+| `ml.apiTokens[].permissions` | 権限。`ml:read` (読み取り) / `ml:write` (書き込み) / `image:generate` (`/v1/images/generations`) / `model3d:generate` (Meshy互換 `/openapi/...`) / `*` (全権限)。権限を絞ったトークンは、その権限を要求する API だけを呼べる（設定・チャット履歴・`/v1/chat/completions` などそれ以外の API は `*` のみ） |
 
 トークンが空配列 (`[]`) の場合、外部 API は使えないが、ブラウザ UI と LLM ツール経由のアクセスは Cookie 認証で動作する。
 

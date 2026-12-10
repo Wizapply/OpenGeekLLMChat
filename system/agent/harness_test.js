@@ -336,6 +336,10 @@ async function main() {
     check(HC.decidePermission({ permissionMode: 'default' }, 'write_file').decision === 'ask', 'default: 許可リスト外は ask (confirm対象)');
     check(HC.decidePermission({ permissionMode: 'acceptEdits' }, 'gdrive_delete_file').decision === 'deny', 'acceptEdits: 破壊的ツールは拒否');
     check(HC.decidePermission({ permissionMode: 'bypassPermissions', disallowedTools: ['web_*'] }, 'web_search').decision === 'deny', 'disallowedTools は bypass より優先');
+    // 未設定は従来どおり全許可、綴り違いなど知らないモード名は確認あり (サーバー側と同じ) に倒す
+    check(HC.decidePermission({}, 'write_file').decision === 'allow', 'permissionMode 未設定: 全許可 (従来どおり)');
+    check(HC.decidePermission({ permissionMode: 'Plan' }, 'write_file').decision === 'ask', '知らないモード名: 書き込みは ask (全許可にしない)');
+    check(HC.decidePermission({ permissionMode: 'readonly' }, 'web_search').decision === 'allow', '知らないモード名: 読み取り専用は許可');
 
     // ツール定義の事前フィルタ (deny のみ除外、ask は confirm できるので残す)
     const defs = [

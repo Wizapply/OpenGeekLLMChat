@@ -33,6 +33,7 @@ const fs = require('fs');
 const path = require('path');
 const { createHarness, neutralHarnessConfig, HARNESS_VERSION } = require('./harness');
 const { GIT_TOOL_META } = require('../git/git_repo');
+const { postJson } = require('../llm/http_json');
 
 /**
  * ツール対応エージェントサーバーを起動
@@ -151,6 +152,11 @@ async function startAgentServer(opts, deps) {
     let backend = null;
     const touch = () => { if (deps.touchChat && (!backend || backend.viaMainChat)) deps.touchChat(); };
     const keepAlive = setInterval(touch, 10000);
+    // クライアントが切れたら (タイムアウト・キャンセル) エージェントループも止める。
+    // 止めないと、応答を受け取る相手がいないまま LLM 呼び出しとツール実行
+    // (git_commit や gdrive_write_file を含む) が maxTurns まで続く
+    const clientAbort = new AbortController();
+    res.on('close', () => { if (!res.writableFinished) clientAbort.abort(); });
 
     try {
       if (deps.acquireBackend) {
@@ -210,6 +216,7 @@ async function startAgentServer(opts, deps) {
         modelName,
         deps,
         ip,
+        signal: clientAbort.signal,
       });
 
       if (stream) {
@@ -248,6 +255,10 @@ async function startAgentServer(opts, deps) {
         });
       }
     } catch (e) {
+      if (clientAbort.signal.aborted) {
+        log(ip, '[エージェントAPI] クライアント切断のため中断しました');
+        return;
+      }
       log(ip, `[エージェントAPI] エラー: ${e.message}`);
       if (!res.headersSent) {
         res.status(500).json({ error: { message: e.message, type: 'server_error' } });
@@ -826,7 +837,7 @@ const TOOL_META = {
  * appConfig.harness が無効 (enabled=false) の場合は素通し設定で動かし、
  * ハーネス導入前のループと同じ挙動 (全ツール許可・付加機能なし) にする。
  */
-async function runAgentLoop({ messages, tools, temperature, maxTokens, passthrough, chatHost, chatPort, modelName, deps, ip }) {
+async function runAgentLoop({ messages, tools, temperature, maxTokens, passthrough, chatHost, chatPort, modelName, deps, ip, signal }) {
   const { log, appConfig } = deps;
   const hc = appConfig?.harness || {};
   const harness = createHarness({
@@ -840,6 +851,7 @@ async function runAgentLoop({ messages, tools, temperature, maxTokens, passthrou
       maxTokens: p.maxTokens !== undefined ? p.maxTokens : maxTokens,
       extra: passthrough,
       stream: false,
+      signal,
     }),
     log: (msg) => log(ip, `[エージェントAPI][harness] ${msg}`),
     onEvent: (ev) => {
@@ -862,7 +874,7 @@ async function runAgentLoop({ messages, tools, temperature, maxTokens, passthrou
     });
   }
 
-  return await harness.run({ messages, temperature, maxTokens });
+  return await harness.run({ messages, temperature, maxTokens, signal });
 }
 
 /**
@@ -1167,9 +1179,12 @@ function pickLlamaPassthrough(body) {
 /**
  * 内部 llama-server を呼ぶ
  */
-async function callLlama({ chatHost, chatPort, modelName, messages, tools, temperature, maxTokens, extra, stream }) {
-  const useHttps = false;  // 内部通信は常にHTTP (localhost)
-  const url = `http://${chatHost}:${chatPort}/v1/chat/completions`;
+// 1回の LLM 呼び出しで無通信を許す上限。stream:false では生成が終わるまで1バイトも
+// 返ってこないので、これが「1回の生成にかけられる時間」になる (遅いモデルの長い応答に合わせて長め)
+const LLAMA_CALL_TIMEOUT_MS = 30 * 60 * 1000;
+
+async function callLlama({ chatHost, chatPort, modelName, messages, tools, temperature, maxTokens, extra, stream, signal }) {
+  const url = `http://${chatHost}:${chatPort}/v1/chat/completions`;   // 内部通信は常にHTTP (localhost)
   const payload = {
     ...(extra || {}),
     model: modelName,
@@ -1180,11 +1195,8 @@ async function callLlama({ chatHost, chatPort, modelName, messages, tools, tempe
   if (temperature !== undefined) payload.temperature = temperature;
   if (maxTokens !== undefined) payload.max_tokens = maxTokens;
 
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  // fetch は使わない (ヘッダ待ち300秒の上限があり、5分を超える生成が必ず失敗する。詳細は http_json.js)
+  const resp = await postJson(url, payload, { signal, timeoutMs: LLAMA_CALL_TIMEOUT_MS });
   if (!resp.ok) {
     const text = await resp.text();
     throw new Error(`llama-server エラー (${resp.status}): ${text.slice(0, 200)}`);

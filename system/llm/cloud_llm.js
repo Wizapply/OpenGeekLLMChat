@@ -293,7 +293,9 @@ function createCloudLlm({ getConfig, baseDir, log }) {
   // ragPolicy が send 以外なら、資料由来の内容を外部に出さない (ブラウザ側で既に伏せていても
   // ここで必ずもう一度掛ける。外部APIへの唯一の出口はこの関数なので、ここが最後の砦)
   function isPrivateText(text, r) {
-    const t = String(text || '').trimStart();
+    // content は文字列とは限らない (画像付きメッセージは [{type:'text'},{type:'image_url'}] の配列)。
+    // String() に掛けると "[object Object]" になり、資料の印を見落として外部に送ってしまう
+    const t = partText(text).trimStart();
     return r.privateMarkers.some(mk => mk && t.startsWith(mk));
   }
 

@@ -350,9 +350,20 @@ function createOrchestrator(deps) {
   /**
    * 1つのモデル呼び出しを実行する（プールからワーカーを確保 → 生成 → 返却）
    */
+  // 中断 (クライアント切断・停止ボタン) されたワークフローでは、これ以上 LLM を呼ばない
+  function assertNotCancelled(run) {
+    if (run && run.cancelled) {
+      const err = new Error('ワークフローは中断されました');
+      err.cancelled = true;
+      throw err;
+    }
+  }
+
   async function callModel({ modelName, messages, node, mode, onDelta, run }) {
+    assertNotCancelled(run);
     const handle = await pool.acquire(modelName, { mode });
     try {
+      assertNotCancelled(run);   // モデルの載せ替え待ちの間に中断された
       const s = samplerFor(node);
       const opts = {
         host: handle.host, port: handle.port,
@@ -371,12 +382,15 @@ function createOrchestrator(deps) {
         // まだ1トークンも受け取っていない接続断は、接続そのものの問題である可能性が高い。
         // ワーカーが生きているなら一度だけ張り直す（部分出力が二重にならないよう
         // 受信済みの場合はやり直さない）。
+        // 中断で接続を切った場合は、接続断に見えても張り直さない
+        assertNotCancelled(run);
         const connLost = CONN_LOST_RE.test(e.message || '') || CONN_LOST_CODES.includes(e.code);
         if (!connLost || received > 0 || pool.getCrash(modelName)) throw e;
         log('-', `[オーケストレーション] 接続断のため再接続して再試行: ${modelName} (${e.message})`);
         return await chatCompletionStream(opts, countingOnDelta, register);
       }
     } catch (e) {
+      if (e.cancelled || (run && run.cancelled)) throw e;   // 中断は異常終了の調査をしない
       // llama-server が落ちると呼び出し側には "socket hang up" しか見えない。
       // プールが記録した終了コードと最終出力を添えて、原因を追えるようにする。
       //
@@ -574,10 +588,25 @@ function createOrchestrator(deps) {
   async function runWorkflow({
     workflow, query, history = [], baseSystem = '',
     images = [], ragChunks = [], onEvent,
+    signal,   // AbortSignal。中断されると実行中の LLM 呼び出しを切り、残りのノードは実行しない
   }) {
     const nodes = (workflow.nodes || []).filter(n => n && n.id);
     const emit = (ev) => { try { onEvent && onEvent(ev); } catch { /* 送信失敗は無視 */ } };
     const run = { activeReqs: new Set(), cancelled: false };
+
+    // 画面の停止ボタンやタブを閉じた後も、残りの全ノードを最後まで実行して
+    // GPU を使い続けていた (1リクエスト最大900秒 × ノード数)。呼び出し側の中断を受けて止める
+    const onAbort = () => {
+      if (run.cancelled) return;
+      run.cancelled = true;
+      log('-', `[オーケストレーション] 「${workflow.name}」を中断します (クライアント切断)`);
+      for (const req of run.activeReqs) { try { req.destroy(new Error('ワークフローは中断されました')); } catch {} }
+      run.activeReqs.clear();
+    };
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     // 使用モデルを集めて resident / swap を決める
     const usedModels = [];
@@ -635,6 +664,7 @@ function createOrchestrator(deps) {
     }
 
     async function execNode(nodeId) {
+      if (run.cancelled) return;
       const node = nodes.find(n => n.id === nodeId);
       if (!node) return;
       if (node.type === 'output') {
@@ -691,6 +721,7 @@ function createOrchestrator(deps) {
           error: e.message, workerCrashed: !!e.workerCrashed,
         });
         emit({ type: 'node_error', id: node.id, label, error: e.message, workerCrashed: !!e.workerCrashed });
+        if (run.cancelled) return;   // 中断による失敗はエラーとして扱わない
         log('-', `[オーケストレーション] ノード「${label}」でエラー: ${e.message}`);
         if (cfg().stopOnNodeError) throw e;
       }
@@ -734,6 +765,7 @@ function createOrchestrator(deps) {
         }
       }
     } finally {
+      if (signal) signal.removeEventListener('abort', onAbort);
       for (const req of run.activeReqs) { try { req.destroy(); } catch {} }
       run.activeReqs.clear();
     }

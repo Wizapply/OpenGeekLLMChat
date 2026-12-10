@@ -432,10 +432,17 @@ function createGitRepos({ getConfig, baseDir, log = () => {} }) {
     const relN = normalizeRelPath(rel);
     const abs = path.resolve(root, relN);
     if (abs !== root && !abs.startsWith(root + path.sep)) throw new Error('リポジトリ外のパスです');
-    // 既存の最も深い祖先の実体パスがリポジトリ内か (symlink 経由の脱出を防ぐ)
+    // 既存の最も深い祖先の実体パスがリポジトリ内か (symlink 経由の脱出を防ぐ)。
+    // 存在確認は lstat (リンクを辿らない) で行う。existsSync はリンクを辿るので、
+    // リンク先がまだ無いシンボリックリンク (link -> ../../outside/new.txt) を
+    // 「存在しない」とみなして素通りし、その後の書き込みがリンクを辿って
+    // リポジトリの外にファイルを作ってしまう
+    const lexists = (q) => { try { fs.lstatSync(q); return true; } catch { return false; } };
     let probe = abs;
-    while (!fs.existsSync(probe) && probe !== root) probe = path.dirname(probe);
-    const real = fs.realpathSync(probe);
+    while (!lexists(probe) && probe !== root) probe = path.dirname(probe);
+    let real;
+    try { real = fs.realpathSync(probe); }
+    catch { throw new Error('リンク先の無いシンボリックリンクです'); }
     if (real !== root && !real.startsWith(root + path.sep)) throw new Error('リポジトリ外を指すシンボリックリンクです');
     if (mustExist && !fs.existsSync(abs)) throw new Error(`ファイルが見つかりません: ${relN}`);
     return { abs, rel: relN, root };
@@ -759,6 +766,8 @@ function createGitRepos({ getConfig, baseDir, log = () => {} }) {
     const args = ['diff', '--stat', '--patch', '--no-ext-diff', '--no-textconv'];
     if (fromS && toS) args.push(fromS, toS);
     else if (fromS) args.push(fromS);
+    // to だけ指定された時は HEAD → to の差分 (以前は to を無視して作業コピーの差分を返していた)
+    else if (toS) args.push('HEAD', toS);
     else {
       // HEAD が無い (コミット0件) リポジトリでは HEAD 指定が失敗するので素の diff
       const h = await runGit(['rev-parse', '--verify', '-q', 'HEAD'], { cwd: repoDir(r), r, allowFail: true });
@@ -813,8 +822,10 @@ function createGitRepos({ getConfig, baseDir, log = () => {} }) {
       if (data.length > maxBytes) throw new Error(`ファイルが大きすぎます (${data.length} bytes > ${maxBytes})`);
       const { abs, rel } = safeWorkPath(r, filePath);
       if (!rel) throw new Error('path を指定してください');
-      if (fs.existsSync(abs) && fs.lstatSync(abs).isSymbolicLink()) throw new Error('シンボリックリンクには書き込めません');
-      if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) throw new Error(`${rel} はディレクトリです`);
+      let lst = null;
+      try { lst = fs.lstatSync(abs); } catch {}
+      if (lst && lst.isSymbolicLink()) throw new Error('シンボリックリンクには書き込めません');
+      if (lst && lst.isDirectory()) throw new Error(`${rel} はディレクトリです`);
       const existed = fs.existsSync(abs);
       fs.mkdirSync(path.dirname(abs), { recursive: true });
       fs.writeFileSync(abs, data);
